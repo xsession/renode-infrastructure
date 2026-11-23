@@ -5,15 +5,18 @@
 // Full license text is available in 'licenses/MIT.txt'.
 //
 
+using System;
 using System.Linq;
 
 using Antmicro.Renode.Core;
+using Antmicro.Renode.Core.Structure;
 using Antmicro.Renode.Core.Structure.Registers;
 using Antmicro.Renode.Exceptions;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals.Sensor;
 using Antmicro.Renode.Peripherals.Timers;
 using Antmicro.Renode.Time;
+using Antmicro.Renode.Utilities.RESD;
 
 namespace Antmicro.Renode.Peripherals.Analog
 {
@@ -39,9 +42,15 @@ namespace Antmicro.Renode.Peripherals.Analog
     // * Multi-ADC (i.e. Dual/Triple) mode
     public class STM32_ADC : BasicDoubleWordPeripheral, IADC, IKnownSize
     {
-        public STM32_ADC(IMachine machine) : base(machine)
+        public STM32_ADC(IMachine machine, double referenceVoltage = 3.3) : base(machine)
         {
+            if(referenceVoltage <= 0)
+            {
+                throw new ConstructionException("referenceVoltage must be positive");
+            }
+            this.referenceVoltage = referenceVoltage;
             channels = Enumerable.Range(0, NumberOfChannels).Select(x => new ADCChannel(this, x)).ToArray();
+            ADCContainer = new SimpleContainerHelper<IRESDSampleSource<VoltageSample>>(machine, this);
 
             DefineRegisters();
 
@@ -55,6 +64,8 @@ namespace Antmicro.Renode.Peripherals.Analog
                   autoUpdate: false,
                   workMode: WorkMode.OneShot);
             samplingTimer.LimitReached += OnConversionFinished;
+
+            this.RegisterDefaultChildren(machine);
         }
 
         public override void Reset()
@@ -64,7 +75,6 @@ namespace Antmicro.Renode.Peripherals.Analog
             {
                 c.Reset();
             }
-            System.Array.Clear(lastSetValues, 0, lastSetValues.Length);
         }
 
         public void FeedSample(uint value, uint channelIdx, int repeat = 1)
@@ -84,22 +94,10 @@ namespace Antmicro.Renode.Peripherals.Analog
             }
         }
 
-        // IADC: lets External Control / co-simulation clients drive a channel.
-        // The value is a raw conversion result (counts), returned by every
-        // subsequent conversion of that channel until changed.
-        public void SetADCValue(int channel, uint value)
-        {
-            if(IsValidChannel((uint)channel))
-            {
-                lastSetValues[channel] = value;
-                channels[channel].FeedSample(value, repeat: -1);
-            }
-        }
-
-        public uint GetADCValue(int channel)
-        {
-            return IsValidChannel((uint)channel) ? lastSetValues[channel] : 0;
-        }
+        // IADC (Renode 1.17): channel voltages come from per-channel sample sources (default
+        // sources, RESD feeds, External Control SetValue). Samples fed with FeedSample take
+        // precedence while any are queued, so the existing raw-count API keeps working.
+        public SimpleContainerHelper<IRESDSampleSource<VoltageSample>> ADCContainer { get; }
 
         public int ADCChannelCount => NumberOfChannels;
 
@@ -274,8 +272,15 @@ namespace Antmicro.Renode.Peripherals.Analog
                   currentChannelIdx);
 
             // Set data register and trigger DMA request
-            currentChannel.PrepareSample();
-            adcData = currentChannel.GetSample();
+            if(currentChannel.HasSamples)
+            {
+                currentChannel.PrepareSample();
+                adcData = currentChannel.GetSample();
+            }
+            else
+            {
+                adcData = VoltageToCounts((int)regularSequence[currentChannelIdx].Value);
+            }
             if(dmaEnabled.Value && dmaIssueRequest.Value)
             {
                 // Issue DMA peripheral request, which when mapped to DMA
@@ -332,7 +337,19 @@ namespace Antmicro.Renode.Peripherals.Analog
         private readonly LimitTimer samplingTimer;
         private readonly IValueRegisterField[] regularSequence = new IValueRegisterField[19];
         private readonly ADCChannel[] channels;
-        private readonly uint[] lastSetValues = new uint[NumberOfChannels];
+        private uint VoltageToCounts(int channel)
+        {
+            if(!ADCContainer.TryGetByAddress(channel, out var source))
+            {
+                return 0;
+            }
+            var volts = source.Sample.Voltage / 1e6;            // VoltageSample is in microvolts
+            var counts = Math.Round(volts / referenceVoltage * MaxCount);
+            return (uint)Math.Max(0, Math.Min(MaxCount, counts));
+        }
+
+        private const double MaxCount = 4095;                  // 12-bit conversions
+        private readonly double referenceVoltage;
 
         private enum Registers
         {

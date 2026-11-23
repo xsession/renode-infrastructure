@@ -77,6 +77,17 @@ namespace Antmicro.Renode.Peripherals.Analog
             }
         }
 
+        public bool HasSamples
+        {
+            get
+            {
+                lock(lockObject)
+                {
+                    return samples.Count > 0 || bufferedSamples != null;
+                }
+            }
+        }
+
         public uint GetSample()
         {
             lock(lockObject)

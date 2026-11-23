@@ -250,11 +250,6 @@ namespace Antmicro.Renode.Utilities
         /// </summary>
         public Action<int, int> ResizeRequested;
 
-        public void TriggerResize(int width, int height)
-        {
-            ResizeRequested?.Invoke(width, height);
-        }
-
         public void Dispose()
         {
             try
@@ -291,7 +286,11 @@ namespace Antmicro.Renode.Utilities
             enqueuedEvent.Set();
         }
 
-        public void TriggerResize(int width, int height) => Resized?.Invoke(width, height);
+        public void TriggerResize(int width, int height)
+        {
+            Resized?.Invoke(width, height);
+            ResizeRequested?.Invoke(width, height);     // custom-cores WebSocket terminal hook
+        }
 
         public int BufferSize { get; private set; }
 
