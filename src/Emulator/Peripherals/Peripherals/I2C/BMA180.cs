@@ -1,5 +1,5 @@
 //
-// Copyright (c) 2010-2020 Antmicro
+// Copyright (c) 2010-2026 Antmicro
 // Copyright (c) 2011-2015 Realtime Embedded
 //
 // This file is licensed under the MIT License.
@@ -17,6 +17,7 @@ namespace Antmicro.Renode.Peripherals.I2C
     {
         public BMA180()
         {
+            random = EmulationManager.Instance.CurrentEmulation.RandomGenerator;
             Reset();
         }
 
@@ -458,7 +459,7 @@ namespace Antmicro.Renode.Peripherals.I2C
         {
         }
 
-        public byte[] Read(int count = 0)
+        public byte[] Read(int count = 1)
         {
             this.NoisyLog("Read {0}", sendData.Select(x => x.ToString("X")).Aggregate((x, y) => x + " " + y));
             return sendData;
@@ -491,8 +492,6 @@ namespace Antmicro.Renode.Peripherals.I2C
             registerData = 0;
             sensorFlipState = (byte)SensorFlipStates.XYZ_111;
         }
-
-        private static readonly PseudorandomNumberGenerator random = EmulationManager.Instance.CurrentEmulation.RandomGenerator;
 
         private void UpdateImage()
         {
@@ -740,6 +739,8 @@ namespace Antmicro.Renode.Peripherals.I2C
         private byte registerData;
         private byte[] sendData;
         private byte sensorFlipState;
+
+        private readonly PseudorandomNumberGenerator random;
 
         private enum SensorFlipStates
         {

@@ -1,5 +1,5 @@
 //
-// Copyright (c) 2010-2022 Antmicro
+// Copyright (c) 2010-2026 Antmicro
 // Copyright (c) 2011-2015 Realtime Embedded
 //
 // This file is licensed under the MIT License.
@@ -17,6 +17,7 @@ namespace Antmicro.Renode.Peripherals.I2C
     {
         public BMC050()
         {
+            random = EmulationManager.Instance.CurrentEmulation.RandomGenerator;
             Reset();
         }
 
@@ -601,7 +602,7 @@ namespace Antmicro.Renode.Peripherals.I2C
             }
         }
 
-        public byte[] Read(int count = 0)
+        public byte[] Read(int count = 1)
         {
             if(sendData == null || sendData.Length < count)
             {
@@ -618,8 +619,6 @@ namespace Antmicro.Renode.Peripherals.I2C
         public void FinishTransmission()
         {
         }
-
-        private static readonly PseudorandomNumberGenerator random = EmulationManager.Instance.CurrentEmulation.RandomGenerator;
 
         private double SensorData(double mean, double sigma)
         {
@@ -956,6 +955,8 @@ namespace Antmicro.Renode.Peripherals.I2C
         private byte registerData;
         private byte[] sendData;
         private byte sensorFlipState;
+
+        private readonly PseudorandomNumberGenerator random;
 
         private enum GRangeModes
         {

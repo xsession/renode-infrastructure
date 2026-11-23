@@ -18,8 +18,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 {
     public class SAM4S_RSTC : BasicDoubleWordPeripheral, IGPIOReceiver, IKnownSize, IHasOwnLife
     {
-        public SAM4S_RSTC(IMachine machine) : base(machine)
+        public SAM4S_RSTC(IMachine machine, List<IPeripheral> ignored = null) : base(machine)
         {
+            ignoredPeripherals = ignored;
+
             NRST.Set();
             DefineRegisters();
         }
@@ -72,17 +74,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(resetPeripherals)
             {
                 var cpu = CPU;
-                var exclude = new List<IPeripheral> { this, machine.SystemBus };
-                if(resetProcessor)
+                var exclude = new List<IPeripheral> { this, machine.SystemBus, cpu };
+                if(!resetProcessor && Watchdog != null)
                 {
-                    if(cpu != null)
-                    {
-                        exclude.Add(cpu);
-                    }
-                    if(Watchdog != null)
-                    {
-                        exclude.Add(Watchdog);
-                    }
+                    exclude.Add(Watchdog);
+                }
+
+                if(ignoredPeripherals != null)
+                {
+                    exclude.AddRange(ignoredPeripherals);
                 }
 
                 var currentVectorBase = cpu?.VectorTableOffset ?? 0x0;
@@ -93,6 +93,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         PostReset?.Invoke(lastResetReason.Value);
                         if(resetProcessor && cpu != null)
                         {
+                            cpu.Reset();
                             cpu.VectorTableOffset = currentVectorBase;
                             cpu.Resume();
                         }
@@ -350,6 +351,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private CortexM cpu;
         private bool cpuChecked;
+
+        private readonly IList<IPeripheral> ignoredPeripherals;
+
         private const int ResetPassword = 0xA5;
 
         public enum ResetType

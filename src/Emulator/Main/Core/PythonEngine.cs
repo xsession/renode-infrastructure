@@ -7,6 +7,7 @@
 //
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 
 using Antmicro.Migrant;
@@ -26,31 +27,7 @@ namespace Antmicro.Renode.Core
     {
         #region Python Engine
 
-        private static readonly ScriptEngine _Engine = CreateEngineSafely();
-
-        // IronPython 2.7's PythonContext.SetStandardIO() queries the console code
-        // page while setting up its stdio (StringOps.GetEncodingName ->
-        // Encoding.IsBrowserDisplay). On some .NET versions / console code pages
-        // (e.g. 852) that throws "No data is available for encoding ...". Pre-set
-        // the runtime's standard IO to the console streams with a fully-populated
-        // in-box UTF-8 encoding so the console code page is never queried.
-        private static ScriptEngine CreateEngineSafely()
-        {
-            var runtime = Python.CreateRuntime();
-            try
-            {
-                var utf8 = System.Text.Encoding.UTF8;
-                runtime.IO.SetOutput(System.Console.OpenStandardOutput(), utf8);
-                runtime.IO.SetInput(System.Console.OpenStandardInput(), utf8);
-                runtime.IO.SetErrorOutput(System.Console.OpenStandardError(), utf8);
-            }
-            catch
-            {
-                // Best effort - if setting the IO fails, fall through to the default
-                // engine creation below.
-            }
-            return Python.GetEngine(runtime);
-        }
+        private static readonly ScriptEngine _Engine = CreateEngine();
 
         #endregion
 
@@ -137,6 +114,49 @@ namespace Antmicro.Renode.Core
         [Transient]
         protected ScriptScope Scope;
 
+        private static ScriptEngine CreateEngine()
+        {
+            // custom-cores: IronPython 2.7's PythonContext.SetStandardIO() queries the console code
+            // page while setting up stdio (StringOps.GetEncodingName -> Encoding.IsBrowserDisplay).
+            // On some .NET versions / console code pages (e.g. 852) that throws "No data is available
+            // for encoding ...". Give the runtime the console streams with an in-box UTF-8 encoding
+            // first, so the code page is never queried.
+            var runtime = Python.CreateRuntime();
+            try
+            {
+                var utf8 = System.Text.Encoding.UTF8;
+                runtime.IO.SetOutput(System.Console.OpenStandardOutput(), utf8);
+                runtime.IO.SetInput(System.Console.OpenStandardInput(), utf8);
+                runtime.IO.SetErrorOutput(System.Console.OpenStandardError(), utf8);
+            }
+            catch
+            {
+                // Best effort: fall back to the default IO setup.
+            }
+            var engine = Python.GetEngine(runtime);
+            var assemblyDirectory = Path.GetDirectoryName(typeof(PythonEngine).Assembly.Location);
+            if(string.IsNullOrEmpty(assemblyDirectory))
+            {
+                return engine;
+            }
+
+            // IronPython derives the standard library path from the location of the entry assembly, but
+            // when Renode is hosted in a native process, Assembly.GetEntryAssembly() returns null, so
+            // we need to add the standard library path manually.
+            // See https://github.com/IronLanguages/ironpython2/blob/7955030af80f7316c4daaef2ce1da0df9b3bf8a8/Src/IronPython/Runtime/PythonContext.cs#L270-L277
+            var standardLibraryPath = Path.Combine(assemblyDirectory, "Lib");
+            if(Directory.Exists(standardLibraryPath))
+            {
+                var searchPaths = engine.GetSearchPaths().ToList();
+                if(!searchPaths.Contains(standardLibraryPath))
+                {
+                    searchPaths.Add(standardLibraryPath);
+                    engine.SetSearchPaths(searchPaths);
+                }
+            }
+            return engine;
+        }
+
         private void InnerInit()
         {
             Scope = Engine.CreateScope();
@@ -212,16 +232,7 @@ namespace Antmicro.Renode.Core
             "import clr",
             "clr.AddReference('Infrastructure')",
             "clr.AddReference('Renode')",
-        #if NET
-            "clr.AddReference('System.Console')", // It was moved to separate assembly on .NET Core.
-        #else
-            // This legacy project compiles without NET defined but runs on .NET Core,
-            // so add both references defensively (each is only present on one runtime).
-            "try: clr.AddReference('System.Console')",
-            "except Exception: pass",
-            "try: clr.AddReference('IronPython.StdLib')",
-            "except Exception: pass",
-        #endif
+            "clr.AddReference('System.Console')",
             "import Antmicro.Renode",
             "import System",
             "import time",
