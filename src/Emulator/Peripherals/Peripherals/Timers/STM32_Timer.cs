@@ -109,7 +109,14 @@ namespace Antmicro.Renode.Peripherals.Timers
                         return;
                     }
 
-                    switch(channel.CompareMode.Value)
+                    // This model's period is ARR ticks, so a compare at CCR >= ARR coincides with the
+                    // update event. Real hardware keeps a PWM output active for the whole period there
+                    // (CCR > ARR) or all but one tick (CCR = ARR); only the compare flag/interrupt is
+                    // raised. Without this guard the match can land after the update and clear the
+                    // output for a full period, so firmware saturating its duty sees dropouts.
+                    var pwmAtOrBeyondReload = channel.Timer.Limit >= Limit
+                        && (channel.CompareMode.Value == OutputCompareMode.PwmMode1 || channel.CompareMode.Value == OutputCompareMode.PwmMode2);
+                    switch(pwmAtOrBeyondReload ? OutputCompareMode.Frozen : channel.CompareMode.Value)
                     {
                     case OutputCompareMode.SetActiveOnMatch:
                         channel.Connection.Blink(); // high pulse
