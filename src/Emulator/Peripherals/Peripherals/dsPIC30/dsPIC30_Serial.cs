@@ -30,8 +30,11 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     public class dsPIC30_SPI : NullRegistrationPointPeripheralContainer<ISPIPeripheral>, IWordPeripheral, IBytePeripheral, IKnownSize,
         ISPIPeripheral, IGPIOReceiver
     {
-        public dsPIC30_SPI(IMachine machine, dsPIC30_SystemControl system = null, ulong frequency = 30000000, bool instantTransfer = false) : base(machine)
+        public dsPIC30_SPI(IMachine machine, IdsPIC_System system = null, ulong frequency = 30000000, bool instantTransfer = false,
+            int bufferOffset = 4) : base(machine)
         {
+            this.bufferOffset = bufferOffset;
+            ErrIRQ = new GPIO();
             this.system = system;
             this.frequency = frequency;
             this.instantTransfer = instantTransfer;
@@ -43,7 +46,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         }
 
         public GPIO IRQ { get; }
-        public long Size => 6;
+        public long Size => bufferOffset + 2;
+        /// <summary>SPI error interrupt (overflow; dsPIC33F SPIxE).</summary>
+        public GPIO ErrIRQ { get; }
 
         /// <summary>Master clock in Hz.</summary>
         public double ClockFrequency
@@ -68,7 +73,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             slaveBytes = 0;
         }
 
-        public dsPIC30_SystemControl Pmd { get; set; }
+        public IdsPIC_System Pmd { get; set; }
         public int PmdBit { get; set; } = -1;
         private bool Disabled => Pmd != null && PmdBit >= 0 && Pmd.ModuleDisabled(PmdBit);
 
@@ -141,8 +146,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             {
             case 0: return (ushort)(stat | (rbf ? 1 : 0) | (txPending ? 2 : 0));
             case 2: return con;
-            case 4: rbf = false; return rx;
-            default: return 0;
+            case 4 when bufferOffset != 4: return con2;
+            default:
+                if(offset == bufferOffset) { rbf = false; return rx; }
+                return 0;
             }
         }
 
@@ -164,7 +171,8 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 break;
             }
             case 2: con = (ushort)(((con & ~mask) | (value & mask)) & 0x6FFF); break;
-            case 4:
+            case 4 when bufferOffset != 4: con2 = (ushort)(((con2 & ~mask) | (value & mask)) & 0xE003); break;
+            case long o when o == bufferOffset:
                 if(!Enabled)
                 {
                     break;
@@ -224,6 +232,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             if(rbf)
             {
                 stat |= 0x40;     // SPIROV: the new word is lost
+                ErrIRQ.Blink();
             }
             else
             {
@@ -233,11 +242,12 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             IRQ.Blink();
         }
 
-        private ushort stat, con, rx, txWord, shiftWord, slaveRx;
+        private ushort stat, con, con2, rx, txWord, shiftWord, slaveRx;
+        private readonly int bufferOffset;
         private bool rbf, txPending, shifting, slaveSelect;
         private int slaveBytes;
         private readonly LimitTimer shifter;
-        private readonly dsPIC30_SystemControl system;
+        private readonly IdsPIC_System system;
         private readonly ulong frequency;
         private readonly bool instantTransfer;
     }
@@ -253,8 +263,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// </summary>
     public class dsPIC30_I2C : SimpleContainer<II2CPeripheral>, IWordPeripheral, IBytePeripheral, IKnownSize
     {
-        public dsPIC30_I2C(IMachine machine, dsPIC30_SystemControl system = null, ulong frequency = 30000000, bool instantBus = false) : base(machine)
+        public dsPIC30_I2C(IMachine machine, IdsPIC_System system = null, ulong frequency = 30000000, bool instantBus = false,
+            bool family33f = false) : base(machine)
         {
+            this.family33f = family33f;
             this.system = system;
             this.frequency = frequency;
             this.instantBus = instantBus;
@@ -268,10 +280,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         public GPIO MasterIRQ { get; }
         public GPIO SlaveIRQ { get; }
-        public long Size => 0x0C;
+        public long Size => family33f ? 0x0E : 0x0C;
 
         /// <summary>SCL frequency in Hz.</summary>
-        public double ClockFrequency => Fcy / (brg + 1.0 + Fcy / 1111111.0);
+        public double ClockFrequency => Fcy / (brg + 1.0 + Fcy / (family33f ? 10000000.0 : 1111111.0));   // dsPIC33F: I2CBRG = Fcy/Fscl - Fcy/10 MHz - 1
 
         public override void Reset()
         {
@@ -286,7 +298,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             pendingAction = null;
         }
 
-        public dsPIC30_SystemControl Pmd { get; set; }
+        public IdsPIC_System Pmd { get; set; }
         public int PmdBit { get; set; } = -1;
         private bool Disabled => Pmd != null && PmdBit >= 0 && Pmd.ModuleDisabled(PmdBit);
 
@@ -316,6 +328,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             case 0x6: return con;
             case 0x8: return stat;
             case 0xA: return add;
+            case 0xC: return msk;
             default: return 0;
             }
         }
@@ -363,6 +376,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 stat &= (ushort)~(~value & mask & 0x04C0);     // IWCOL, I2COV, BCL cleared by software
                 break;
             case 0xA: add = (ushort)(((add & ~mask) | (value & mask)) & 0x3FF); break;
+            case 0xC: msk = (ushort)(((msk & ~mask) | (value & mask)) & 0x3FF); break;
             }
         }
 
@@ -497,13 +511,14 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             pending.Clear();
         }
 
-        private ushort rcv, trn, brg, con, stat, add;
+        private ushort rcv, trn, brg, con, stat, add, msk;
+        private readonly bool family33f;
         private II2CPeripheral device;
         private State state;
         private Action pendingAction;
         private readonly List<byte> pending = new List<byte>();
         private readonly LimitTimer bus;
-        private readonly dsPIC30_SystemControl system;
+        private readonly IdsPIC_System system;
         private readonly ulong frequency;
         private readonly bool instantBus;
 

@@ -141,10 +141,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private readonly LimitTimer timer;
     }
 
-    /// <summary>Common base of the timers: clock from <see cref="dsPIC30_SystemControl"/>, lazy flags, power gating.</summary>
+    /// <summary>Common base of the timers: clock from <see cref="IdsPIC_System"/>, lazy flags, power gating.</summary>
     public abstract class dsPIC30_TimerBase : dsPIC30_Sfr
     {
-        protected dsPIC30_TimerBase(IMachine machine, long size, dsPIC30_SystemControl system, ulong frequency,
+        protected dsPIC30_TimerBase(IMachine machine, long size, IdsPIC_System system, ulong frequency,
             dsPIC30_InterruptController intc) : base(machine, size)
         {
             this.system = system;
@@ -227,7 +227,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         internal static int Prescale(ushort tcon) => new[] { 1, 8, 64, 256 }[(tcon >> 4) & 3];
 
-        protected readonly dsPIC30_SystemControl system;
+        protected readonly IdsPIC_System system;
         protected readonly dsPIC30_InterruptController intc;
         private readonly ulong fallbackFrequency;
         private readonly Dictionary<dsPIC30_TimerUnit, bool> interruptEnabled = new Dictionary<dsPIC30_TimerUnit, bool>();
@@ -243,7 +243,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// </summary>
     public class dsPIC30_Timer1 : dsPIC30_TimerBase, IGPIOReceiver
     {
-        public dsPIC30_Timer1(IMachine machine, dsPIC30_SystemControl system = null, dsPIC30_InterruptController intc = null,
+        public dsPIC30_Timer1(IMachine machine, IdsPIC_System system = null, dsPIC30_InterruptController intc = null,
             ulong frequency = 30000000, ulong externalFrequency = 32768, int source = 3)
             : base(machine, 6, system, frequency, intc)
         {
@@ -331,7 +331,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// </summary>
     public class dsPIC30_TimerPair : dsPIC30_TimerBase, INumberedGPIOOutput, IGPIOReceiver
     {
-        public dsPIC30_TimerPair(IMachine machine, dsPIC30_SystemControl system = null, dsPIC30_InterruptController intc = null,
+        public dsPIC30_TimerPair(IMachine machine, IdsPIC_System system = null, dsPIC30_InterruptController intc = null,
             ulong frequency = 30000000, ulong externalFrequency = 0, string name = "timer2", int sourceB = 6, int sourceC = 7)
             : base(machine, 0x0E, system, frequency, intc)
         {
@@ -367,6 +367,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         public ulong Period(int which) => Is32Bit ? ((ulong)pr[1] << 16 | pr[0]) : pr[which];
 
         public bool Running(int which) => units[Unit(which)].Running;
+
+        /// <summary>Control, period or counter changed (consumers re-plan their compares).</summary>
+        public event Action Configured;
 
         /// <summary>A consumer (output compare, ADC) needs <see cref="PeriodMatch"/> events of timer `which`.</summary>
         public void RequireEvents(int which, object owner, bool need)
@@ -535,6 +538,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 units[i].Configure(Bit(tcon[i], 15), Prescale(tcon[i]), external ? externalFrequency : Fcy, pr[i]);
                 units[i].Hold(Bit(tcon[i], 6) && !external && !gate[i], Frozen(tcon[i], external));
             }
+            Configured?.Invoke();
         }
 
         private ushort hld;

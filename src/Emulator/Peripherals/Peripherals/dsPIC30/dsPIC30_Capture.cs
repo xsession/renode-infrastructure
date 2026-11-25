@@ -35,6 +35,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 workMode: WorkMode.OneShot, eventEnabled: true);
             compare.LimitReached += OnCompare;
             timer.PeriodMatch += source => { if(source == TimerIndex) { OnPeriod(); } };
+            timer.Configured += () => { if(Mode >= 1 && Mode <= 5) { SyncTime(machine); Plan(timer.Counter(TimerIndex)); } };
             Reset();
         }
 
@@ -258,9 +259,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private void Arm(ulong now)
         {
             compare.Enabled = false;
-            if(pending.Count == 0)
+            if(pending.Count == 0 || !timer.Running(TimerIndex))
             {
-                return;
+                return;                    // a stopped time base never reaches the compare
             }
             var ticks = pending[0].Item1 - now;
             if(ticks == 0)

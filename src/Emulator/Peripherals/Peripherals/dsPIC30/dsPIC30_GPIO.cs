@@ -28,12 +28,23 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     public class dsPIC30_GPIOPort : dsPIC30_Sfr, INumberedGPIOOutput, IGPIOReceiver
     {
         public dsPIC30_GPIOPort(IMachine machine, ushort implementedPins = 0xFFFF, dsPIC30_ChangeNotification changeNotification = null,
-            string cnMap = "", bool idleLevel = false, dsPIC30_ADC12 analog = null) : base(machine, 6)
+            string cnMap = "", bool idleLevel = false, IdsPIC_AnalogConfig analog = null, bool openDrainRegister = false,
+            string analogMap = "")
+            : base(machine, openDrainRegister ? 8 : 6)
         {
             this.implemented = implementedPins;
             this.cn = changeNotification;
             this.idleLevel = idleLevel;
             this.analog = analog;
+            for(var i = 0; i < 16; i++)
+            {
+                anOf[i] = analogMap == "" ? i : -1;          // default: pin n is ANn (dsPIC30F port B)
+            }
+            foreach(var pair in (analogMap ?? "").Split(new[] { ',', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var kv = pair.Split(':');
+                anOf[int.Parse(kv[0])] = int.Parse(kv[1]);
+            }
             var c = new Dictionary<int, IGPIO>();
             for(var i = 0; i < 80; i++)
             {
@@ -61,6 +72,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         {
             tris = implemented;
             lat = 0;
+            odc = 0;
             Array.Clear(external, 0, 16);
             Array.Clear(driven, 0, 16);
             Array.Clear(peripheral, 0, 16);
@@ -71,6 +83,27 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 c.Unset();
             }
             UpdateOutputs();
+        }
+
+        /// <summary>A peripheral (pin select) drives pin <paramref name="pin"/>.</summary>
+        public void DrivePeripheral(int pin, bool level)
+        {
+            if(pin >= 0 && pin < 16 && (!peripheral[pin] || peripheralLevel[pin] != level))
+            {
+                peripheral[pin] = true;
+                peripheralLevel[pin] = level;
+                UpdateOutputs();
+            }
+        }
+
+        /// <summary>No peripheral drives pin <paramref name="pin"/> any more: TRIS/LAT control it again.</summary>
+        public void ReleasePeripheral(int pin)
+        {
+            if(pin >= 0 && pin < 16 && peripheral[pin])
+            {
+                peripheral[pin] = false;
+                UpdateOutputs();
+            }
         }
 
         public void OnGPIO(int number, bool value)
@@ -105,6 +138,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             case 0: return tris;
             case 2: return PortValue();
             case 4: return lat;
+            case 6: return odc;
             default: return 0;
             }
         }
@@ -116,6 +150,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             case 0: tris = (ushort)(Merge(tris, value, mask) & implemented | ~implemented & 0); break;
             case 2:
             case 4: lat = (ushort)(Merge(lat, value, mask) & implemented); break;
+            case 6: odc = (ushort)(Merge(odc, value, mask) & implemented); break;
             }
             UpdateOutputs();
         }
@@ -126,7 +161,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             {
                 return peripheralLevel[pin];
             }
-            if(!Bit(tris, pin))
+            if(!Bit(tris, pin) && !(Bit(odc, pin) && Bit(lat, pin)))
             {
                 return Bit(lat, pin);
             }
@@ -140,7 +175,18 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private ushort PortValue()
         {
             ushort v = 0;
-            var analogPins = analog == null ? (ushort)0 : (ushort)~analog.AnalogPins();
+            ushort analogPins = 0;
+            if(analog != null)
+            {
+                var inputs = analog.AnalogInputs;
+                for(var i = 0; i < 16; i++)
+                {
+                    if(anOf[i] >= 0 && (inputs & (1u << anOf[i])) != 0)
+                    {
+                        analogPins |= (ushort)(1 << i);
+                    }
+                }
+            }
             for(var i = 0; i < 16; i++)
             {
                 if(Bit(implemented, i) && PinLevel(i) && !Bit(analogPins, i))
@@ -167,7 +213,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 {
                     mirror |= (ushort)(1 << i);
                 }
-                if(!Bit(tris, i) || peripheral[i])
+                if((!Bit(tris, i) && !(Bit(odc, i) && Bit(lat, i))) || peripheral[i])
                 {
                     drive |= (ushort)(1 << i);
                     if(l)
@@ -204,7 +250,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             UpdateOutputs();
         }
 
-        private ushort tris, lat;
+        private ushort tris, lat, odc;
         private ushort lastLevel, lastDrive, lastMirror;
         private readonly ushort implemented;
         private readonly bool idleLevel;
@@ -212,7 +258,8 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private readonly bool[] driven = new bool[16];
         private readonly bool[] peripheral = new bool[16];
         private readonly bool[] peripheralLevel = new bool[16];
-        private readonly dsPIC30_ADC12 analog;
+        private readonly IdsPIC_AnalogConfig analog;
+        private readonly int[] anOf = new int[16];
         private readonly int[] cnOf = new int[16];
         private readonly dsPIC30_ChangeNotification cn;
     }
@@ -224,8 +271,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// </summary>
     public class dsPIC30_ChangeNotification : dsPIC30_Sfr
     {
-        public dsPIC30_ChangeNotification(IMachine machine) : base(machine, 8)
+        /// <param name="pullupOffset">CNPU1 offset from CNEN1: 4 (dsPIC30F) or 8 (dsPIC33F, CNPU1 at 0x0068)</param>
+        public dsPIC30_ChangeNotification(IMachine machine, int pullupOffset = 4) : base(machine, pullupOffset + 4)
         {
+            this.pullupOffset = pullupOffset;
             IRQ = new GPIO();
             Reset();
         }
@@ -245,18 +294,21 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             }
         }
 
-        public bool PullUp(int cn) => cn >= 0 && cn < 32 && (regs[2 + cn / 16] & (1 << (cn % 16))) != 0;
+        public bool PullUp(int cn) => cn >= 0 && cn < 32 && (regs[pullupOffset / 2 + cn / 16] & (1 << (cn % 16))) != 0;
 
-        protected override ushort Read(long offset) => offset < 8 ? regs[offset / 2] : (ushort)0;
+        protected override ushort Read(long offset) => Valid(offset) ? regs[offset / 2] : (ushort)0;
+
+        private bool Valid(long offset) => offset < 4 || (offset >= pullupOffset && offset < pullupOffset + 4);
 
         protected override void Write(long offset, ushort value, ushort mask)
         {
-            if(offset < 8)
+            if(Valid(offset))
             {
                 regs[offset / 2] = Merge(regs[offset / 2], value, mask);
             }
         }
 
-        private readonly ushort[] regs = new ushort[4];
+        private readonly ushort[] regs = new ushort[8];
+        private readonly int pullupOffset;
     }
 }

@@ -28,9 +28,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// (its interrupt wakes the device); otherwise Sleep stops the ADC, and ADSIDL stops it in Idle.
     /// Fcy comes from <c>system</c> (or <c>frequency</c>).
     /// </summary>
-    public class dsPIC30_ADC12 : dsPIC30_Sfr, IADC, IGPIOReceiver
+    public class dsPIC30_ADC12 : dsPIC30_Sfr, IADC, IGPIOReceiver, IdsPIC_AnalogConfig
     {
-        public dsPIC30_ADC12(IMachine machine, dsPIC30_SystemControl system = null, ulong frequency = 30000000,
+        public dsPIC30_ADC12(IMachine machine, IdsPIC_System system = null, ulong frequency = 30000000,
             double referenceVoltage = 5.0, dsPIC30_TimerPair timer = null, double rcTad = 1.5e-6) : base(machine, 0x2C)
         {
             this.system = system;
@@ -73,6 +73,8 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         /// <summary>ADPCFG: pins configured analog (bit 0) read 0 on PORTB.</summary>
         public Func<ushort> AnalogPins { get; private set; }
+
+        public uint AnalogInputs => (uint)(~adpcfg & 0xFFFF);
 
         public SimpleContainerHelper<IRESDSampleSource<VoltageSample>> ADCContainer { get; }
 
@@ -301,7 +303,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private readonly uint avdd;
         private readonly ulong frequency;
         private readonly double rcTad;
-        private readonly dsPIC30_SystemControl system;
+        private readonly IdsPIC_System system;
         private readonly dsPIC30_TimerPair timer;
         private readonly LimitTimer step;
     }

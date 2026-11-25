@@ -4,6 +4,7 @@
 //
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
@@ -12,23 +13,46 @@ using Antmicro.Renode.Peripherals.CPU;
 namespace Antmicro.Renode.Peripherals.dsPIC30
 {
     /// <summary>
-    /// dsPIC30F interrupt controller: INTCON2, IFS0-2, IEC0-2, IPC0-10, INTTREG (register at 0x0082;
-    /// INTCON1 lives in the CPU). GPIO inputs 0-47 are the interrupt sources in vector order
-    /// (0 INT0, 1 IC1, 2 OC1, 3 T1, ... see the device data sheet): a rising edge sets the flag.
-    /// Inputs 64-68 are the INT0-INT4 pins, edge-selected by INTCON2.INTxEP.
-    /// The highest-priority pending, enabled source (ties: lower vector) is published to the CPU.
+    /// dsPIC30F/dsPIC33F interrupt controller at 0x0082: INTCON2, IFSx, IECx, IPCx, INTTREG
+    /// (INTCON1 lives in the CPU). The layout is a parameter:
+    /// dsPIC30F5011 (defaults): 3 IFS/IEC, IEC at +0x0A, IPC0-10 at +0x12, INTTREG at +0x2E, INT0-4 at
+    /// vectors 0, 16, 23, 36, 37;
+    /// dsPIC33FJ128MC802: <c>flagRegisters: 5</c>, <c>iecOffset: 0x12</c>, <c>ipcOffset: 0x22</c>,
+    /// <c>ipcCount: 19</c>, <c>inttregOffset: 0x5E</c>, <c>intPins: "0,20,29"</c>, <c>size: 0x60</c>.
+    /// GPIO inputs 0..sources-1 are the interrupt sources in vector order: a rising edge sets the flag.
+    /// Inputs 128.. (or 64.. when that is above the sources) are the INTx pins, edge-selected by
+    /// INTCON2.INTxEP. The highest-priority pending, enabled source (ties: lower vector) is published
+    /// to the CPU. <see cref="SourceEvent"/> reports every hardware flag event (the dsPIC33F DMA
+    /// controller triggers on them).
     /// </summary>
     public class dsPIC30_InterruptController : dsPIC30_Sfr, IGPIOReceiver
     {
-        public dsPIC30_InterruptController(IMachine machine, dsPIC33 cpu, int sources = 48) : base(machine, 0x30)
+        public dsPIC30_InterruptController(IMachine machine, dsPIC33 cpu, int sources = 48, int flagRegisters = 3,
+            int iecOffset = 0x0A, int ipcOffset = 0x12, int ipcCount = 11, int inttregOffset = 0x2E,
+            string intPins = "0,16,23,36,37", long size = 0x30) : base(machine, size)
         {
             this.cpu = cpu;
-            this.sources = sources;
+            this.sources = Math.Min(sources, 16 * flagRegisters);
+            this.iecOffset = iecOffset;
+            this.ipcOffset = ipcOffset;
+            this.inttregOffset = inttregOffset;
+            ifs = new ushort[flagRegisters];
+            iec = new ushort[flagRegisters];
+            ipc = new ushort[ipcCount];
+            this.intPins = intPins.Split(',').Select(x => int.Parse(x.Trim())).ToArray();
+            pinState = new bool[this.intPins.Length];
+            intconMask = (ushort)(0x8000 | ((1 << this.intPins.Length) - 1));
             IRQ = new GPIO();
             Reset();
         }
 
         public GPIO IRQ { get; }
+
+        /// <summary>A peripheral raised source n (whether or not its interrupt is enabled).</summary>
+        public event Action<int> SourceEvent;
+
+        /// <summary>First GPIO input number of the INTx pins (64 is also accepted when it is above the sources).</summary>
+        public const int PinInputBase = 128;
 
         public override void Reset()
         {
@@ -50,15 +74,16 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         public void OnGPIO(int number, bool value)
         {
-            if(number >= 64 && number < 64 + IntPins.Length)
+            var pinBase = number >= PinInputBase ? PinInputBase : (number >= sources && number >= 64 ? 64 : -1);
+            if(pinBase >= 0 && number - pinBase < intPins.Length)
             {
-                var pin = number - 64;
+                var pin = number - pinBase;
                 var old = pinState[pin];
                 pinState[pin] = value;
                 var falling = Bit(intcon2, pin);
                 if(old != value && value != falling)
                 {
-                    SetFlag(IntPins[pin]);
+                    SetFlag(intPins[pin]);
                 }
                 return;
             }
@@ -78,13 +103,18 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         /// <summary>Set the interrupt flag of <paramref name="source"/> (vector order).</summary>
         public void SetFlag(int source)
         {
+            if(source < 0 || source >= sources)
+            {
+                return;
+            }
             ifs[source / 16] |= (ushort)(1 << (source % 16));
             Update();
+            SourceEvent?.Invoke(source);
         }
 
         public bool IsFlagSet(int source) => (ifs[source / 16] & (1 << (source % 16))) != 0;
 
-        public int Priority(int source) => (ipc[source / 4] >> (4 * (source % 4))) & 7;
+        public int Priority(int source) => source / 4 < ipc.Length ? (ipc[source / 4] >> (4 * (source % 4))) & 7 : 0;
 
         public bool IsEnabled(int source) => (iec[source / 16] & (1 << (source % 16))) != 0;
 
@@ -107,48 +137,63 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             }
         }
 
+        private int FlagIndex(long offset) => offset >= 2 && offset < 2 + 2 * ifs.Length ? (int)(offset - 2) / 2 : -1;
+        private int EnableIndex(long offset) => offset >= iecOffset && offset < iecOffset + 2 * iec.Length ? (int)(offset - iecOffset) / 2 : -1;
+        private int PriorityIndex(long offset) => offset >= ipcOffset && offset < ipcOffset + 2 * ipc.Length ? (int)(offset - ipcOffset) / 2 : -1;
+
         protected override ushort Read(long offset)
         {
-            if(((offset >= 0x02 && offset <= 0x06) || offset == 0x2E) && lazy.Count > 0)
+            if((FlagIndex(offset) >= 0 || offset == inttregOffset) && lazy.Count > 0)
             {
                 SyncTime(machine);
                 PollLazy();
             }
-            switch(offset)
+            if(offset == 0)
             {
-            case 0x00: return (ushort)((intcon2 & 0x801F) | ((ulong)cpu.GetRegister((int)dsPIC33Registers.DISICNT) != 0 ? 0x4000 : 0));
-            case 0x02: case 0x04: case 0x06: return ifs[(offset - 0x02) / 2];
-            case 0x0A: case 0x0C: case 0x0E: return iec[(offset - 0x0A) / 2];
-            case 0x2E: return inttreg;
-            default:
-                if(offset >= 0x12 && offset <= 0x26)
-                {
-                    return ipc[(offset - 0x12) / 2];
-                }
-                return 0;
+                return (ushort)((intcon2 & intconMask) | ((ulong)cpu.GetRegister((int)dsPIC33Registers.DISICNT) != 0 ? 0x4000 : 0));
             }
+            if(offset == inttregOffset)
+            {
+                return inttreg;
+            }
+            int i;
+            if((i = FlagIndex(offset)) >= 0)
+            {
+                return ifs[i];
+            }
+            if((i = EnableIndex(offset)) >= 0)
+            {
+                return iec[i];
+            }
+            if((i = PriorityIndex(offset)) >= 0)
+            {
+                return ipc[i];
+            }
+            return 0;
         }
 
         protected override void Write(long offset, ushort value, ushort mask)
         {
-            switch(offset)
+            int i;
+            if(offset == 0)
             {
-            case 0x00:
-                intcon2 = (ushort)(Merge(intcon2, value, mask) & 0x801F);
+                intcon2 = (ushort)(Merge(intcon2, value, mask) & intconMask);
                 cpu.SetAlternateVectorTable(Bit(intcon2, 15));
-                break;
-            case 0x02: case 0x04: case 0x06: ifs[(offset - 0x02) / 2] = Merge(ifs[(offset - 0x02) / 2], value, mask); break;
-            case 0x0A: case 0x0C: case 0x0E:
+            }
+            else if((i = FlagIndex(offset)) >= 0)
             {
-                var r = (int)(offset - 0x0A) / 2;
-                var old = iec[r];
-                iec[r] = Merge(old, value, mask);
-                var changed = old ^ iec[r];
+                ifs[i] = Merge(ifs[i], value, mask);
+            }
+            else if((i = EnableIndex(offset)) >= 0)
+            {
+                var old = iec[i];
+                iec[i] = Merge(old, value, mask);
+                var changed = old ^ iec[i];
                 if(changed != 0)
                 {
                     foreach(var l in lazy)
                     {
-                        if(l.Item1 / 16 == r && (changed & (1 << (l.Item1 % 16))) != 0)
+                        if(l.Item1 / 16 == i && (changed & (1 << (l.Item1 % 16))) != 0)
                         {
                             if(IsEnabled(l.Item1))
                             {
@@ -158,15 +203,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                         }
                     }
                 }
-                break;
             }
-            case 0x2E: break;
-            default:
-                if(offset >= 0x12 && offset <= 0x26)
-                {
-                    ipc[(offset - 0x12) / 2] = (ushort)(Merge(ipc[(offset - 0x12) / 2], value, mask) & 0x7777);
-                }
-                break;
+            else if((i = PriorityIndex(offset)) >= 0)
+            {
+                ipc[i] = (ushort)(Merge(ipc[i], value, mask) & 0x7777);
             }
             Update();
         }
@@ -195,15 +235,12 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         private readonly List<Tuple<int, Action, Action<bool>>> lazy = new List<Tuple<int, Action, Action<bool>>>();
         private ushort intcon2, inttreg;
-        private readonly ushort[] ifs = new ushort[3];
-        private readonly ushort[] iec = new ushort[3];
-        private readonly ushort[] ipc = new ushort[11];
-        private readonly bool[] pinState = new bool[5];
-        private readonly bool[] sourceState = new bool[64];
+        private readonly ushort intconMask;
+        private readonly ushort[] ifs, iec, ipc;
+        private readonly bool[] pinState;
+        private readonly bool[] sourceState = new bool[128];
+        private readonly int[] intPins;
+        private readonly int sources, iecOffset, ipcOffset, inttregOffset;
         private readonly dsPIC33 cpu;
-        private readonly int sources;
-
-        // vector numbers of INT0..INT4 (dsPIC30F5011)
-        private static readonly int[] IntPins = { 0, 16, 23, 36, 37 };
     }
 }

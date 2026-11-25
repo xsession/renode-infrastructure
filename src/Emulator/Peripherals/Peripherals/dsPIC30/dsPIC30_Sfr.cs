@@ -12,6 +12,16 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// Base of the dsPIC30F SFR blocks: 16-bit registers with byte access. Byte writes are merged
     /// into the word by the peripheral (no read side effects), as in the device.
     /// </summary>
+    /// <summary>What peripherals need from a dsPIC system model (dsPIC30F or dsPIC33F): Fcy, power state, module disable.</summary>
+    public interface IdsPIC_System : IPeripheral
+    {
+        ulong CpuFrequency { get; }
+        dsPIC30_PowerState PowerState { get; }
+        event System.Action<ulong> ClockChanged;
+        event System.Action<dsPIC30_PowerState> PowerChanged;
+        bool ModuleDisabled(int bit);
+    }
+
     public abstract class dsPIC30_Sfr : IWordPeripheral, IBytePeripheral, IKnownSize
     {
         protected dsPIC30_Sfr(IMachine machine, long size)
@@ -24,7 +34,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         /// <summary>Peripheral module disable: the system control and the module's bit (PMD1 0-15, PMD2 16-31).
         /// While the bit is set the module reads 0 and ignores writes.</summary>
-        public dsPIC30_SystemControl Pmd { get; set; }
+        public IdsPIC_System Pmd { get; set; }
         public int PmdBit { get; set; } = -1;
 
         public ushort ReadWord(long offset)

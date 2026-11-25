@@ -67,7 +67,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// Flash operations complete at once (the CPU stalls on the device); EEPROM operations take
     /// <c>eepromWriteTime</c>. Completion clears WR and raises the NVM interrupt (IRQ).
     /// </summary>
-    public class dsPIC30_SystemControl : dsPIC30_Sfr
+    public class dsPIC30_SystemControl : dsPIC30_Sfr, IdsPIC_System
     {
         public dsPIC30_SystemControl(IMachine machine, dsPIC33 cpu, ulong cpuFrequency = 0, ulong oscillatorFrequency = 7372800,
             ulong secondaryFrequency = 32768, ulong eepromBase = 0x7FFC00, ulong configBase = 0xF80000, double eepromWriteTime = 0.002,

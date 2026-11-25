@@ -28,7 +28,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// </summary>
     public class dsPIC30_DCI : dsPIC30_Sfr, IGPIOReceiver
     {
-        public dsPIC30_DCI(IMachine machine, dsPIC30_SystemControl system = null, ulong frequency = 30000000) : base(machine, 0x20)
+        public dsPIC30_DCI(IMachine machine, IdsPIC_System system = null, ulong frequency = 30000000) : base(machine, 0x20)
         {
             this.system = system;
             this.frequency = frequency;
@@ -223,7 +223,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private readonly ushort[] rxShadow = new ushort[4];
         private readonly Queue<ushort> input = new Queue<ushort>();
         private readonly LimitTimer frameTimer;
-        private readonly dsPIC30_SystemControl system;
+        private readonly IdsPIC_System system;
         private readonly ulong frequency;
     }
 }

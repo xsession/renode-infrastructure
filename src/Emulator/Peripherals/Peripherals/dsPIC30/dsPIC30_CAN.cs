@@ -35,7 +35,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// </summary>
     public class dsPIC30_CAN : dsPIC30_Sfr, ICAN
     {
-        public dsPIC30_CAN(IMachine machine, dsPIC30_SystemControl system = null, ulong frequency = 30000000, bool instantTransmit = false) : base(machine, 0x9C)
+        public dsPIC30_CAN(IMachine machine, IdsPIC_System system = null, ulong frequency = 30000000, bool instantTransmit = false) : base(machine, 0x9C)
         {
             this.system = system;
             this.frequency = frequency;
@@ -442,7 +442,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private bool busOff;
         private readonly LimitTimer recovery;
         private readonly LimitTimer busTimer;
-        private readonly dsPIC30_SystemControl system;
+        private readonly IdsPIC_System system;
         private readonly ulong frequency;
         private readonly bool instantTransmit;
 
