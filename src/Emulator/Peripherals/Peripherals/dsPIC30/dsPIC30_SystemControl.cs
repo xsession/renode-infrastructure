@@ -1,0 +1,303 @@
+//
+// Copyright (c) 2026 embeddyn contributors
+// This file is licensed under the MIT License.
+//
+using System;
+using System.Collections.Generic;
+
+using Antmicro.Renode.Core;
+using Antmicro.Renode.Logging;
+using Antmicro.Renode.Peripherals.Bus;
+using Antmicro.Renode.Peripherals.CPU;
+using Antmicro.Renode.Peripherals.Timers;
+using Antmicro.Renode.Time;
+
+namespace Antmicro.Renode.Peripherals.dsPIC30
+{
+    /// <summary>
+    /// dsPIC30F system control at 0x0740: RCON, OSCCON, the NVM controller (NVMCON, NVMADR,
+    /// NVMADRU, NVMKEY at +0x20) and PMD1/PMD2 (+0x30), plus the watchdog timer.
+    ///
+    /// Reset causes: power-on (POR, BOR), RESET instruction (SWR), illegal opcode (IOPUWR),
+    /// trap conflict (TRAPR), watchdog (WDTO); RCON.SLEEP/IDLE after PWRSAV. The watchdog follows
+    /// the FWDT configuration word (FWDTEN, FWPSA, FWPSB) read from program space at reset, or
+    /// RCON.SWDTEN; nominal period 2 ms times the prescalers.
+    ///
+    /// NVM: table writes fill the write latches; NVMCON operations 0x41/0x01 (erase/program a
+    /// 32-instruction flash row), 0x44/0x45/0x46 (erase EEPROM word/row/all), 0x04/0x05 (write
+    /// EEPROM word/row) and 0x08 (configuration word) run after the 0x55/0xAA unlock sequence.
+    /// Flash operations complete at once (the CPU stalls on the device); EEPROM operations take
+    /// <c>eepromWriteTime</c>. Completion clears WR and raises the NVM interrupt (IRQ).
+    /// </summary>
+    public class dsPIC30_SystemControl : dsPIC30_Sfr
+    {
+        public dsPIC30_SystemControl(IMachine machine, dsPIC33 cpu, ulong cpuFrequency = 30000000,
+            ulong eepromBase = 0x7FFC00, ulong configBase = 0xF80000, double eepromWriteTime = 0.002) : base(machine, 0x34)
+        {
+            this.cpu = cpu;
+            this.eepromBase = eepromBase;
+            this.configBase = configBase;
+            CpuFrequency = cpuFrequency;
+            cpu.PerformanceInMips = (uint)Math.Max(1, cpuFrequency / 1000000);
+            IRQ = new GPIO();
+            watchdog = new LimitTimer(machine.ClockSource, 1000, this, "watchdog", limit: 2, direction: Direction.Ascending,
+                workMode: WorkMode.Periodic, eventEnabled: true);
+            watchdog.LimitReached += WatchdogTimeout;
+            eepromTimer = new LimitTimer(machine.ClockSource, 1000000, this, "eeprom", limit: (ulong)Math.Max(1, eepromWriteTime * 1e6),
+                direction: Direction.Ascending, workMode: WorkMode.OneShot, eventEnabled: true);
+            eepromTimer.LimitReached += CompleteOperation;
+            cpu.ResetRequested += OnResetRequested;
+            cpu.PowerSave += sleep => rcon |= (ushort)(sleep ? RconSleep : RconIdle);
+            cpu.ClearWatchdog += () => watchdog.Value = 0;
+            cpu.TableWrite += OnTableWrite;
+            pendingResetFlags = RconPor | RconBor;
+            // the configuration words are loaded with the firmware, after the platform is built
+            machine.StateChanged += (m, args) =>
+            {
+                if(args.CurrentState == MachineStateChangedEventArgs.State.Started)
+                {
+                    started = true;
+                    ConfigureWatchdog();
+                }
+            };
+            Reset();
+        }
+
+        /// <summary>Instruction clock Fcy in Hz.</summary>
+        public ulong CpuFrequency { get; }
+
+        public GPIO IRQ { get; }
+
+        public override void Reset()
+        {
+            rcon = pendingResetFlags;
+            pendingResetFlags = 0;
+            osccon = 0x3020;
+            nvmcon = 0; nvmadr = 0; nvmadru = 0; unlock = 0;
+            pmd1 = 0; pmd2 = 0;
+            latches.Clear();
+            eepromTimer.Enabled = false;
+            pendingOperation = null;
+            IRQ.Unset();
+            ConfigureWatchdog();
+        }
+
+        protected override ushort Read(long offset)
+        {
+            switch(offset)
+            {
+            case 0x00: return rcon;
+            case 0x02: return osccon;
+            case 0x20: return nvmcon;
+            case 0x22: return nvmadr;
+            case 0x24: return nvmadru;
+            case 0x26: return 0;
+            case 0x30: return pmd1;
+            case 0x32: return pmd2;
+            default: return 0;
+            }
+        }
+
+        protected override void Write(long offset, ushort value, ushort mask)
+        {
+            switch(offset)
+            {
+            case 0x00:
+                rcon = Merge(rcon, value, mask);
+                ConfigureWatchdog();
+                break;
+            case 0x02:
+                osccon = (ushort)((Merge(osccon, value, mask) & ~1) | 0x0020);   // OSWEN completes at once, PLL locked
+                break;
+            case 0x20:
+            {
+                var old = nvmcon;
+                nvmcon = (ushort)(Merge(nvmcon, value, mask) & 0xE17F | (old & 0x8000));
+                if(Bit(value, 15) && (mask & 0x8000) != 0 && !Bit(old, 15))
+                {
+                    StartOperation();
+                }
+                break;
+            }
+            case 0x22: nvmadr = Merge(nvmadr, value, mask); break;
+            case 0x24: nvmadru = (ushort)(Merge(nvmadru, value, mask) & 0xFF); break;
+            case 0x26:
+            {
+                var key = (byte)((value & mask) >> ((mask & 0xFF) != 0 ? 0 : 8));
+                unlock = key == 0x55 ? 1 : (key == 0xAA && unlock == 1 ? 2 : 0);
+                break;
+            }
+            case 0x30: pmd1 = Merge(pmd1, value, mask); break;
+            case 0x32: pmd2 = Merge(pmd2, value, mask); break;
+            }
+        }
+
+        private void OnResetRequested(int reason)
+        {
+            pendingResetFlags = reason == 0 ? RconSwr : reason == 1 ? RconIopuwr : RconTrapr;
+            machine.RequestReset();
+        }
+
+        private void ConfigureWatchdog()
+        {
+            if(!started)
+            {
+                return;
+            }
+            var fwdt = ReadConfig(2);
+            var enabled = Bit(fwdt, 15) || Bit(rcon, 5);
+            var psa = new[] { 1, 8, 64, 512 }[(fwdt >> 4) & 3];
+            var psb = (fwdt & 0xF) + 1;
+            var periodMs = 2.0 * psa * psb;
+            watchdog.Enabled = false;
+            watchdog.Frequency = 1000;
+            watchdog.Limit = (ulong)Math.Max(1, periodMs);
+            watchdog.Value = 0;
+            watchdog.Enabled = enabled;
+        }
+
+        private void WatchdogTimeout()
+        {
+            if(Bit(rcon, 3) || Bit(rcon, 2))
+            {
+                // a watchdog timeout wakes the device from Sleep/Idle instead of resetting it
+                rcon |= RconWdto;
+                cpu.WakeUp();
+                return;
+            }
+            this.Log(LogLevel.Info, "Watchdog timeout: reset");
+            pendingResetFlags = RconWdto;
+            machine.RequestReset();
+        }
+
+        private ushort ReadConfig(int index)
+        {
+            return (ushort)machine.SystemBus.ReadDoubleWord(dsPIC33.ProgramAddress(configBase + 2 * (ulong)index));
+        }
+
+        private void OnTableWrite(uint address, uint value, int flags)
+        {
+            var high = (flags & 1) != 0;
+            var isByte = (flags & 2) != 0;
+            var word = address & ~1u;
+            latches.TryGetValue(word, out var latch);
+            if(!latches.ContainsKey(word))
+            {
+                latch = 0xFFFFFF;
+            }
+            if(high)
+            {
+                latch = (latch & 0x00FFFF) | ((value & 0xFF) << 16);
+            }
+            else if(isByte)
+            {
+                var shift = (address & 1) != 0 ? 8 : 0;
+                latch = (latch & ~(0xFFu << shift)) | ((value & 0xFF) << shift);
+            }
+            else
+            {
+                latch = (latch & 0xFF0000) | (value & 0xFFFF);
+            }
+            latches[word] = latch;
+        }
+
+        private void StartOperation()
+        {
+            if(unlock != 2 || !Bit(nvmcon, 14))
+            {
+                this.Log(LogLevel.Warning, "NVM: WR without WREN or unlock sequence");
+                nvmcon = (ushort)((nvmcon & ~0x8000) | 0x2000);
+                unlock = 0;
+                return;
+            }
+            unlock = 0;
+            nvmcon |= 0x8000;
+            var address = ((ulong)nvmadru << 16) | nvmadr;
+            var op = nvmcon & 0x7F;
+            Action action;
+            var eeprom = false;
+            switch(op)
+            {
+            case 0x41: action = () => Fill(address & ~0x3FUL, 32, 0xFFFFFF); break;
+            case 0x01: action = () => ProgramLatches(address & ~0x3FUL, 32); break;
+            case 0x44: action = () => Fill(address & ~1UL, 1, 0xFFFF); eeprom = true; break;
+            case 0x45: action = () => Fill(address & ~0x1FUL, 16, 0xFFFF); eeprom = true; break;
+            case 0x46: action = () => Fill(eepromBase, 512, 0xFFFF); eeprom = true; break;
+            case 0x04: action = () => ProgramLatches(address & ~1UL, 1); eeprom = true; break;
+            case 0x05: action = () => ProgramLatches(address & ~0x1FUL, 16); eeprom = true; break;
+            case 0x08: action = () => ProgramLatches(address & ~1UL, 1); break;
+            default:
+                this.Log(LogLevel.Warning, "NVM: unsupported operation 0x{0:X2}", op);
+                action = () => { };
+                break;
+            }
+            if(eeprom)
+            {
+                pendingOperation = action;
+                eepromTimer.Value = 0;
+                eepromTimer.Enabled = true;
+            }
+            else
+            {
+                action();
+                CompleteOperation();
+            }
+        }
+
+        private void CompleteOperation()
+        {
+            pendingOperation?.Invoke();
+            pendingOperation = null;
+            latches.Clear();
+            nvmcon &= 0x7FFF;
+            IRQ.Blink();
+        }
+
+        private void Fill(ulong isaStart, int words, uint value)
+        {
+            for(var i = 0; i < words; i++)
+            {
+                WriteProgramWord(isaStart + 2 * (ulong)i, value);
+            }
+            Invalidate(isaStart, words);
+        }
+
+        private void ProgramLatches(ulong isaStart, int words)
+        {
+            for(var i = 0; i < words; i++)
+            {
+                var a = (uint)(isaStart + 2 * (ulong)i);
+                if(latches.TryGetValue(a, out var v))
+                {
+                    WriteProgramWord(a, v);
+                }
+            }
+            Invalidate(isaStart, words);
+        }
+
+        private void WriteProgramWord(ulong isa, uint value)
+        {
+            machine.SystemBus.WriteDoubleWord(dsPIC33.ProgramAddress(isa), value & 0xFFFFFF);
+        }
+
+        private void Invalidate(ulong isaStart, int words)
+        {
+            var start = dsPIC33.ProgramAddress(isaStart);
+            cpu.OrderTranslationBlocksInvalidation(new IntPtr((long)start), new IntPtr((long)(start + 4 * (ulong)words)));
+        }
+
+        private ushort rcon, osccon, nvmcon, nvmadr, nvmadru, pmd1, pmd2;
+        private int unlock;
+        private bool started;
+        private ushort pendingResetFlags;
+        private Action pendingOperation;
+        private readonly Dictionary<uint, uint> latches = new Dictionary<uint, uint>();
+        private readonly LimitTimer watchdog;
+        private readonly LimitTimer eepromTimer;
+        private readonly dsPIC33 cpu;
+        private readonly ulong eepromBase, configBase;
+
+        private const ushort RconPor = 1 << 0, RconBor = 1 << 1, RconIdle = 1 << 2, RconSleep = 1 << 3, RconWdto = 1 << 4,
+            RconSwr = 1 << 6, RconIopuwr = 1 << 14, RconTrapr = 1 << 15;
+    }
+}

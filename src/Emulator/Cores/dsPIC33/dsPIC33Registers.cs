@@ -85,6 +85,10 @@ namespace Antmicro.Renode.Peripherals.CPU
             { dsPIC33Registers.DCOUNT,  new CPURegister(21, 16, isGeneral: false, isReadonly: false, aliases: new[] { "DCOUNT"  }) },
             { dsPIC33Registers.CORCON,  new CPURegister(22, 16, isGeneral: false, isReadonly: false, aliases: new[] { "CORCON"  }) },
             { dsPIC33Registers.DISICNT, new CPURegister(23, 16, isGeneral: false, isReadonly: false, aliases: new[] { "DISICNT" }) },
+            { dsPIC33Registers.SPLIM,   new CPURegister(24, 16, isGeneral: false, isReadonly: false, aliases: new[] { "SPLIM"   }) },
+            { dsPIC33Registers.INTCON1, new CPURegister(25, 16, isGeneral: false, isReadonly: false, aliases: new[] { "INTCON1" }) },
+            { dsPIC33Registers.ISAPC,   new CPURegister(26, 32, isGeneral: false, isReadonly: false, aliases: new[] { "ISAPC"   }) },
+            { dsPIC33Registers.MODCON,  new CPURegister(27, 16, isGeneral: false, isReadonly: false, aliases: new[] { "MODCON"  }) },
         };
     }
 
@@ -102,5 +106,9 @@ namespace Antmicro.Renode.Peripherals.CPU
         DCOUNT  = 21,
         CORCON  = 22,
         DISICNT = 23,
+        SPLIM   = 24,
+        INTCON1 = 25,
+        ISAPC   = 26,   // architectural PC; PC is the bus address 0x01000000 + 2 * ISAPC
+        MODCON  = 27,
     }
 }
