@@ -52,8 +52,12 @@ namespace Antmicro.Renode.Peripherals.CPU
         /// <summary>Supplies interrupt vectors (vector number -> 22-bit address, or -1).</summary>
         public Func<int, long> VectorProvider { get; set; }
 
-        /// <summary>ST1.EALLOW: protected registers are writable.</summary>
-        public bool Eallow => (TlibC2000GetSt1() & 0x40) != 0;
+        /// <summary>ST1.EALLOW: protected registers are writable (or the override of another bus
+        /// master, e.g. the CLA's MSTF.MEALLOW while it writes).</summary>
+        public bool Eallow => EallowOverride ?? (TlibC2000GetSt1() & 0x40) != 0;
+
+        /// <summary>Set by another bus master around its own accesses (null: the CPU's EALLOW).</summary>
+        public bool? EallowOverride { get; set; }
 
         public uint StatusRegister1 => TlibC2000GetSt1();
 
@@ -105,9 +109,12 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         /// <summary>
         /// Load a TI C2000 ELF (.out, EABI): program headers carry word addresses; the segments
-        /// are written at 2 x address and the PC set to the entry point.
+        /// are written at 2 x address and the PC set to the entry point (when
+        /// <paramref name="setPc"/>). Only segments within word addresses
+        /// [<paramref name="minWord"/>, <paramref name="maxWord"/>] are loaded (e.g. the boot ROM
+        /// image also describes register DSECTs).
         /// </summary>
-        public void LoadTIProgram(ReadFilePath path)
+        public void LoadTIProgram(ReadFilePath path, bool setPc = true, ulong minWord = 0, ulong maxWord = 0x3FFFFF)
         {
             var e = File.ReadAllBytes(path);
             if(e.Length < 52 || e[0] != 0x7F || e[1] != (byte)'E' || e[2] != (byte)'L' || e[3] != (byte)'F')
@@ -130,7 +137,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 var off = (int)Le32(ph + 4);
                 var paddr = Le32(ph + 12);
                 var filesz = (int)Le32(ph + 16);
-                if(filesz == 0)
+                if(filesz == 0 || paddr < minWord || paddr + (ulong)filesz / 2 - 1 > maxWord)
                 {
                     continue;
                 }
@@ -138,7 +145,25 @@ namespace Antmicro.Renode.Peripherals.CPU
                 Array.Copy(e, off, data, 0, filesz);
                 sysbus.WriteBytes(data, BusAddress(paddr), context: this);
             }
-            PC = (uint)BusAddress(entry);
+            if(setPc)
+            {
+                PC = (uint)BusAddress(entry);
+            }
+        }
+
+        /// <summary>After a reset the C28x fetches the reset vector at 0x3FFFC0 (VMAP = 1).</summary>
+        public override void Reset()
+        {
+            base.Reset();
+            var vectorAddress = BusAddress(0x3FFFC0);
+            if(machine.SystemBus.WhatIsAt(vectorAddress, this) != null)
+            {
+                var vector = machine.SystemBus.ReadDoubleWord(vectorAddress, this) & 0x3FFFFF;
+                if(vector != 0)
+                {
+                    PC = (uint)BusAddress(vector);
+                }
+            }
         }
 
         protected override Interrupt DecodeInterrupt(int number)
