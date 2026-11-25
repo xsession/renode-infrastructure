@@ -17,8 +17,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// GPIO inputs 0-15: the pins as driven from outside. Inputs 16-31: a peripheral output on
     /// pin n-16 (output compare, ...): once driven it overrides TRIS and LAT for that pin.
     /// Outputs 0-15: the pin level while the MCU drives it (TRIS = 0 or a peripheral output).
-    /// Outputs 16-31 and 32-47 mirror every pin's level (both banks), so peripheral inputs on the
-    /// pin (INTx, ICx, TxCK, ADC trigger) can be wired from the platform: `[16+n] -> intc@64`.
+    /// Outputs 16-31, 32-47, 48-63 and 64-79 mirror every pin's level (four banks), so up to four
+    /// peripheral inputs on one pin (INTx, ICx, TxCK, ADC trigger, OC faults) can be wired from the
+    /// platform: `[16+n] -> intc@64`.
     /// PORTx reads the pin: the driven level, the external level for inputs (or the CN pull-up, or
     /// <c>idleLevel</c>, while nothing drives it); pins that <c>analog</c> (the ADC's ADPCFG) has
     /// configured analog read 0. <c>cnMap</c> ("pin:cn,...") routes input changes to the
@@ -34,7 +35,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             this.idleLevel = idleLevel;
             this.analog = analog;
             var c = new Dictionary<int, IGPIO>();
-            for(var i = 0; i < 48; i++)
+            for(var i = 0; i < 80; i++)
             {
                 c[i] = new GPIO();
             }
@@ -192,6 +193,8 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                     var l = (mirror & bit) != 0;
                     Connections[16 + i].Set(l);
                     Connections[32 + i].Set(l);
+                    Connections[48 + i].Set(l);
+                    Connections[64 + i].Set(l);
                 }
             }
         }

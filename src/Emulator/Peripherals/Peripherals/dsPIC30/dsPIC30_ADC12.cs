@@ -96,6 +96,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             }
         }
 
+        /// <summary>Input voltage of channel <paramref name="channel"/> in volts.</summary>
+        public double ChannelVoltage(int channel) => this.GetVoltage(channel) / 1e6;
+
         /// <summary>Converted value of channel <paramref name="channel"/> with the current references (0..4095).</summary>
         public int Counts(int channel)
         {

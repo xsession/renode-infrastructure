@@ -57,6 +57,12 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         public int CpuPriority => TlibGetCpuPriority();
 
+        /// <summary>Request hardware trap n (1 oscillator fail, 2 address error, 3 stack error, 4 math error).</summary>
+        public void RaiseTrap(int n)
+        {
+            TlibRaiseTrap(n);
+        }
+
         /// <summary>Leave Sleep/Idle without vectoring (e.g. a watchdog timeout).</summary>
         public void WakeUp()
         {
@@ -168,6 +174,9 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         [Import]
         private readonly Func<int> TlibGetCpuPriority;
+
+        [Import]
+        private readonly Action<int> TlibRaiseTrap;
 #pragma warning restore 649
 
         private readonly Dictionary<ulong, string> ExceptionDescriptionsMap =

@@ -25,7 +25,13 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// CxCFG1/CxCFG2: TQ = 2 (BRP + 1) / Fcan, Fcan = Fcy (CANCKS = 1) or 4 Fcy; bit = 1 + (PRSEG + 1) +
     /// (SEG1PH + 1) + SEG2 TQ. TXREQ clears and TXnIF sets when the frame has been sent; queued buffers go
     /// one after another by TXPRI. ABAT aborts pending requests (TXABT). In Disable mode a frame on the
-    /// bus sets WAKIF instead of being received. Error counters stay 0 (no bus errors are modelled).
+    /// bus sets WAKIF instead of being received.
+    /// Errors (fault injection): <see cref="InjectTransmitErrors"/>, <see cref="InjectReceiveErrors"/> and
+    /// <see cref="AcknowledgePresent"/> = false (every frame gets an ACK error and is retried) move the
+    /// TEC/REC counters (CxEC) by the CAN rules (+8 per transmit error, +1 per receive error, -1 per
+    /// success); CxINTF shows EWARN/TXWARN/RXWARN (96), TXBP/RXBP (128) and TXBO (TEC > 255: bus-off, no
+    /// transmissions, automatic recovery after 128 x 11 bit times). ERRIF is raised on every state change,
+    /// TXERR marks the buffer that hit an error.
     /// </summary>
     public class dsPIC30_CAN : dsPIC30_Sfr, ICAN
     {
@@ -38,7 +44,30 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             busTimer = new LimitTimer(machine.ClockSource, 1000000000, this, "can-tx", limit: 1, direction: Direction.Ascending,
                 workMode: WorkMode.OneShot, eventEnabled: true);
             busTimer.LimitReached += FrameDone;
+            recovery = new LimitTimer(machine.ClockSource, 1000000000, this, "can-busoff", limit: 1, direction: Direction.Ascending,
+                workMode: WorkMode.OneShot, eventEnabled: true);
+            recovery.LimitReached += Recovered;
             Reset();
+        }
+
+        /// <summary>False: no other node acknowledges, so every transmission fails and is retried.</summary>
+        public bool AcknowledgePresent { get; set; } = true;
+
+        public int TransmitErrorCount => tec;
+        public int ReceiveErrorCount => rec;
+
+        /// <summary>Count <paramref name="count"/> transmit errors (+8 each), as from bit or form errors on the bus.</summary>
+        public void InjectTransmitErrors(int count)
+        {
+            tec += 8 * count;
+            UpdateErrorState();
+        }
+
+        /// <summary>Count <paramref name="count"/> receive errors (+1 each).</summary>
+        public void InjectReceiveErrors(int count)
+        {
+            rec = Math.Min(255, rec + count);
+            UpdateErrorState();
         }
 
         /// <summary>Nominal bit rate from CxCFG1/CxCFG2 in bit/s.</summary>
@@ -68,6 +97,8 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             regs[Ctrl / 2] = 0x0480;     // REQOP = OPMODE = configuration
             busTimer.Enabled = false;
             sending = -1;
+            tec = rec = 0;
+            busOff = false;
             UpdateIrq(0);
         }
 
@@ -91,6 +122,8 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         {
             return offset < Size ? regs[offset / 2] : (ushort)0;
         }
+
+        // CxEC (0x9A) is read-only
 
         protected override void Write(long offset, ushort value, ushort mask)
         {
@@ -121,8 +154,8 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 return;
             }
             case Intf:
-                // flags are cleared by software (write 0); the overflow/state bits too
-                regs[i] = (ushort)(old & (value | ~mask));
+                // flags are cleared by software (write 0); the error-state bits 8-13 follow the counters
+                regs[i] = (ushort)((old & (value | ~mask) & ~0x3F00) | (old & 0x3F00));
                 UpdateIrq(0);
                 return;
             case Inte:
@@ -132,6 +165,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             case 0x7E: case 0x8E:
                 // RXFUL is cleared by software; FILHIT read-only
                 regs[i] = (ushort)((old & ~0x0004 & ~0x0080) | (Merge(old, value, mask) & 0x0004) | (old & 0x0080 & (value | ~mask)));
+                return;
+            }
+            if(offset == 0x9A)
+            {
                 return;
             }
             regs[i] = Merge(old, value, mask);
@@ -146,7 +183,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private void TransmitPending()
         {
             var mode = OpMode;
-            if(sending >= 0 || mode == ModeConfig || mode == ModeDisable || mode == ModeListen)
+            if(sending >= 0 || busOff || mode == ModeConfig || mode == ModeDisable || mode == ModeListen)
             {
                 return;
             }
@@ -182,7 +219,24 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 return;
             }
             var frame = BuildFrame(TxBase[b]);
+            if(!AcknowledgePresent && OpMode != ModeLoopback)
+            {
+                // ACK error: the frame stays requested and is retried; an error-passive node does not count it
+                regs[TxCon[b] / 2] |= 0x0010;           // TXERR
+                if(tec < 128)
+                {
+                    tec += 8;
+                }
+                UpdateErrorState();
+                TransmitPending();
+                return;
+            }
             regs[TxCon[b] / 2] &= unchecked((ushort)~0x0078);
+            if(tec > 0)
+            {
+                tec--;
+                UpdateErrorState();
+            }
             if(OpMode == ModeLoopback)
             {
                 Receive(frame, false);
@@ -256,6 +310,11 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 UpdateIrq(0x0020);
                 return;
             }
+            if(rec > 0)
+            {
+                rec = rec > 127 ? 120 : rec - 1;
+                UpdateErrorState();
+            }
             var b = buffer == 0 ? 0x80 : 0x70;
             uint sid, eid = 0;
             if(frame.ExtendedFormat)
@@ -316,6 +375,44 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             return (((frame.Id & 0x3FFFF) ^ feid) & meid) == 0;
         }
 
+        private void UpdateErrorState()
+        {
+            ushort flags = 0;
+            if(tec >= 96 || rec >= 96) { flags |= 0x0100; }      // EWARN
+            if(rec >= 96) { flags |= 0x0200; }                   // RXWARN
+            if(tec >= 96) { flags |= 0x0400; }                   // TXWARN
+            if(rec >= 128) { flags |= 0x0800; }                  // RXBP
+            if(tec >= 128) { flags |= 0x1000; }                  // TXBP
+            if(tec > 255) { flags |= 0x2000; }                   // TXBO
+            var old = (ushort)(regs[Intf / 2] & 0x3F00);
+            regs[Intf / 2] = (ushort)((regs[Intf / 2] & ~0x3F00) | flags);
+            regs[0x9A / 2] = (ushort)((Math.Min(255, tec) << 8) | Math.Min(255, rec));
+            if(tec > 255 && !busOff)
+            {
+                busOff = true;
+                busTimer.Enabled = false;
+                sending = -1;
+                // recovery after 128 occurrences of 11 recessive bits
+                recovery.Enabled = false;
+                recovery.Limit = (ulong)Math.Max(1, Math.Round(128 * 11 * 1e9 / Math.Max(1, BitRate)));
+                recovery.Value = 0;
+                recovery.Enabled = true;
+            }
+            if(old != flags)
+            {
+                regs[Intf / 2] |= 0x0020;                         // ERRIF
+                UpdateIrq(0x0020);
+            }
+        }
+
+        private void Recovered()
+        {
+            busOff = false;
+            tec = rec = 0;
+            UpdateErrorState();
+            TransmitPending();
+        }
+
         private int Icode()
         {
             var active = regs[Intf / 2] & regs[Inte / 2] & 0xFF;
@@ -341,6 +438,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         private readonly ushort[] regs = new ushort[0x9C / 2];
         private int sending = -1;
+        private int tec, rec;
+        private bool busOff;
+        private readonly LimitTimer recovery;
         private readonly LimitTimer busTimer;
         private readonly dsPIC30_SystemControl system;
         private readonly ulong frequency;
