@@ -738,6 +738,12 @@ namespace Antmicro.Renode.Peripherals.CAN
             {
                 HandleTransmitSuccess(i, frame);
             }
+            if(rv.TestRegister.LoopBackMode.Value)
+            {
+                // the looped-back frame is received at the end of its own transmission, so TC and
+                // the reception flags (DRX, RFxN) become visible together
+                LoopbackReceive(canMessage);
+            }
 
             machine.LocalTimeSource.ExecuteInNearestSyncedState(__ =>
             {
@@ -832,7 +838,6 @@ namespace Antmicro.Renode.Peripherals.CAN
             {
                 transmitted = true;
                 this.NoisyLog("Loopbacked message");
-                LoopbackReceive(canMessage);
             }
 
             if(fs != null)
