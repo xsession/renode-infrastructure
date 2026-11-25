@@ -4,6 +4,7 @@
 //
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Peripherals.Bus;
+using Antmicro.Renode.Peripherals.CPU;
 
 namespace Antmicro.Renode.Peripherals.dsPIC30
 {
@@ -21,26 +22,40 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         public long Size { get; }
 
+        /// <summary>Peripheral module disable: the system control and the module's bit (PMD1 0-15, PMD2 16-31).
+        /// While the bit is set the module reads 0 and ignores writes.</summary>
+        public dsPIC30_SystemControl Pmd { get; set; }
+        public int PmdBit { get; set; } = -1;
+
         public ushort ReadWord(long offset)
         {
-            return Read(offset & ~1L);
+            return Disabled ? (ushort)0 : Read(offset & ~1L);
         }
 
         public void WriteWord(long offset, ushort value)
         {
-            Write(offset & ~1L, value, 0xFFFF);
+            if(!Disabled)
+            {
+                Write(offset & ~1L, value, 0xFFFF);
+            }
         }
 
         public byte ReadByte(long offset)
         {
-            return (byte)(Read(offset & ~1L) >> (int)(8 * (offset & 1)));
+            return Disabled ? (byte)0 : (byte)(Read(offset & ~1L) >> (int)(8 * (offset & 1)));
         }
 
         public void WriteByte(long offset, byte value)
         {
+            if(Disabled)
+            {
+                return;
+            }
             var shift = (int)(8 * (offset & 1));
             Write(offset & ~1L, (ushort)(value << shift), (ushort)(0xFF << shift));
         }
+
+        protected bool Disabled => Pmd != null && PmdBit >= 0 && Pmd.ModuleDisabled(PmdBit);
 
         public abstract void Reset();
 
@@ -49,6 +64,16 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         /// <summary>Write the bits of <paramref name="mask"/> (0xFFFF, 0x00FF or 0xFF00).</summary>
         protected abstract void Write(long offset, ushort value, ushort mask);
+
+        /// <summary>Bring virtual time up to the executing instruction (timers read mid-block would lag
+        /// by up to a time quantum). Only acts on the CPU thread.</summary>
+        internal static void SyncTime(IMachine machine)
+        {
+            if(machine.SystemBus.TryGetCurrentCPU(out var cpu) && cpu is BaseCPU b && b.OnPossessedThread)
+            {
+                b.SyncTime();
+            }
+        }
 
         protected static ushort Merge(ushort old, ushort value, ushort mask)
         {

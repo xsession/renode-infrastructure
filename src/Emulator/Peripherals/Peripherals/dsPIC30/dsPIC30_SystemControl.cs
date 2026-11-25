@@ -14,9 +14,27 @@ using Antmicro.Renode.Time;
 
 namespace Antmicro.Renode.Peripherals.dsPIC30
 {
+    public enum dsPIC30_PowerState
+    {
+        Run,
+        Idle,
+        Sleep,
+    }
+
     /// <summary>
     /// dsPIC30F system control at 0x0740: RCON, OSCCON, the NVM controller (NVMCON, NVMADR,
-    /// NVMADRU, NVMKEY at +0x20) and PMD1/PMD2 (+0x30), plus the watchdog timer.
+    /// NVMADRU, NVMKEY at +0x20) and PMD1/PMD2 (+0x30), plus the watchdog timer, the clock and the
+    /// power state.
+    ///
+    /// Clock: Fcy = Fosc / POST / 4. Fosc follows the FOSC configuration word when the machine
+    /// starts: FOS selects primary (FPR: XT/HS/EC/ERC from <c>oscillatorFrequency</c>, with PLL x4/x8/x16;
+    /// FRC with PLL), FRC 7.37 MHz, LPRC 512 kHz or the 32.768 kHz secondary oscillator. OSCCON.NOSC +
+    /// OSWEN switch the source when FCKSM allows it; POST divides. <c>cpuFrequency</c> > 0 fixes Fcy
+    /// instead. Peripherals given <c>system</c> follow <see cref="ClockChanged"/>; the CPU runs at
+    /// Fcy rounded to whole MIPS (Renode's CPU rate is an integer).
+    ///
+    /// Power: PWRSAV #1 enters Idle, #0 Sleep (<see cref="PowerState"/>, RCON.IDLE/SLEEP); the first
+    /// instruction or interrupt after wake-up returns to Run.
     ///
     /// Reset causes: power-on (POR, BOR), RESET instruction (SWR), illegal opcode (IOPUWR),
     /// trap conflict (TRAPR), watchdog (WDTO); RCON.SLEEP/IDLE after PWRSAV. The watchdog follows
@@ -31,14 +49,16 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// </summary>
     public class dsPIC30_SystemControl : dsPIC30_Sfr
     {
-        public dsPIC30_SystemControl(IMachine machine, dsPIC33 cpu, ulong cpuFrequency = 30000000,
-            ulong eepromBase = 0x7FFC00, ulong configBase = 0xF80000, double eepromWriteTime = 0.002) : base(machine, 0x34)
+        public dsPIC30_SystemControl(IMachine machine, dsPIC33 cpu, ulong cpuFrequency = 0, ulong oscillatorFrequency = 7372800,
+            ulong secondaryFrequency = 32768, ulong eepromBase = 0x7FFC00, ulong configBase = 0xF80000, double eepromWriteTime = 0.002) : base(machine, 0x34)
         {
             this.cpu = cpu;
             this.eepromBase = eepromBase;
             this.configBase = configBase;
-            CpuFrequency = cpuFrequency;
-            cpu.PerformanceInMips = (uint)Math.Max(1, cpuFrequency / 1000000);
+            fixedFcy = cpuFrequency;
+            primary = oscillatorFrequency;
+            secondary = secondaryFrequency;
+            SetFcy(cpuFrequency > 0 ? cpuFrequency : oscillatorFrequency / 4);
             IRQ = new GPIO();
             watchdog = new LimitTimer(machine.ClockSource, 1000, this, "watchdog", limit: 2, direction: Direction.Ascending,
                 workMode: WorkMode.Periodic, eventEnabled: true);
@@ -47,7 +67,12 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 direction: Direction.Ascending, workMode: WorkMode.OneShot, eventEnabled: true);
             eepromTimer.LimitReached += CompleteOperation;
             cpu.ResetRequested += OnResetRequested;
-            cpu.PowerSave += sleep => rcon |= (ushort)(sleep ? RconSleep : RconIdle);
+            cpu.PowerSave += sleep =>
+            {
+                rcon |= (ushort)(sleep ? RconSleep : RconIdle);
+                SetPower(sleep ? dsPIC30_PowerState.Sleep : dsPIC30_PowerState.Idle);
+            };
+            cpu.Woken += () => SetPower(dsPIC30_PowerState.Run);
             cpu.ClearWatchdog += () => watchdog.Value = 0;
             cpu.TableWrite += OnTableWrite;
             pendingResetFlags = RconPor | RconBor;
@@ -57,6 +82,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 if(args.CurrentState == MachineStateChangedEventArgs.State.Started)
                 {
                     started = true;
+                    ConfigureClock();
                     ConfigureWatchdog();
                 }
             };
@@ -64,7 +90,25 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         }
 
         /// <summary>Instruction clock Fcy in Hz.</summary>
-        public ulong CpuFrequency { get; }
+        public ulong CpuFrequency { get; private set; }
+
+        /// <summary>Oscillator frequency Fosc (before POST and the /4) in Hz.</summary>
+        public ulong OscillatorFrequency { get; private set; }
+
+        public dsPIC30_PowerState PowerState { get; private set; }
+
+        public event Action<ulong> ClockChanged;
+        public event Action<dsPIC30_PowerState> PowerChanged;
+
+        /// <summary>PMD bit `bit` (0-15 PMD1, 16-31 PMD2) is set: the module is disabled.</summary>
+        public bool ModuleDisabled(int bit) => bit < 16 ? (pmd1 & (1 << bit)) != 0 : (pmd2 & (1 << (bit - 16))) != 0;
+
+        /// <summary>MCLR: external reset (RCON.EXTR).</summary>
+        public void ExternalReset()
+        {
+            pendingResetFlags = RconExtr;
+            machine.RequestReset();
+        }
 
         public GPIO IRQ { get; }
 
@@ -72,7 +116,12 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         {
             rcon = pendingResetFlags;
             pendingResetFlags = 0;
-            osccon = 0x3020;
+            SetPower(dsPIC30_PowerState.Run);
+            osccon = (ushort)(((fosc >> 8 & 3) << 12) | ((fosc >> 8 & 3) << 8) | 0x0020);
+            if(started)
+            {
+                ConfigureClock();
+            }
             nvmcon = 0; nvmadr = 0; nvmadru = 0; unlock = 0;
             pmd1 = 0; pmd2 = 0;
             latches.Clear();
@@ -107,8 +156,19 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 ConfigureWatchdog();
                 break;
             case 0x02:
-                osccon = (ushort)((Merge(osccon, value, mask) & ~1) | 0x0020);   // OSWEN completes at once, PLL locked
+            {
+                // COSC read-only; OSWEN starts a switch to NOSC (if FCKSM allows), done at once; PLL locked
+                var v = Merge(osccon, value, mask);
+                var nosc = (v >> 8) & 3;
+                var cosc = (osccon >> 12) & 3;
+                if((v & 1) != 0 && ((fosc >> 14) & 3) < 2)
+                {
+                    cosc = nosc;
+                }
+                osccon = (ushort)((v & 0x0FCA & ~1) | (cosc << 12) | 0x0020);
+                ConfigureClock();
                 break;
+            }
             case 0x20:
             {
                 var old = nvmcon;
@@ -132,6 +192,69 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             }
         }
 
+        private void ConfigureClock()
+        {
+            if(started)
+            {
+                fosc = ReadConfig(0);
+            }
+            if(fixedFcy > 0)
+            {
+                OscillatorFrequency = fixedFcy * 4;
+                SetFcy(fixedFcy);
+                return;
+            }
+            var source = (osccon >> 12) & 3;
+            ulong f;
+            switch(source)
+            {
+            case 0: f = secondary; break;
+            case 1: f = Frc; break;
+            case 2: f = Lprc; break;
+            default:
+            {
+                var fpr = fosc & 0xF;
+                var pll = new ulong[] { 1, 4, 1, 16, 1, 4, 8, 16, 1, 1, 8, 1, 1, 4, 8, 16 }[fpr];
+                var frc = fpr == 1 || fpr == 3 || fpr == 0xA;
+                f = (frc ? Frc : primary) * pll;
+                break;
+            }
+            }
+            var post = new ulong[] { 1, 4, 16, 64 }[(osccon >> 6) & 3];
+            OscillatorFrequency = f;
+            SetFcy(f / post / 4);
+        }
+
+        private void SetFcy(ulong fcy)
+        {
+            fcy = Math.Max(1, fcy);
+            var changed = fcy != CpuFrequency;
+            CpuFrequency = fcy;
+            var mips = (uint)Math.Max(1, Math.Round(fcy / 1e6));
+            if(cpu.PerformanceInMips != mips)
+            {
+                cpu.PerformanceInMips = mips;
+            }
+            if(changed)
+            {
+                if(fcy % 1000000 != 0)
+                {
+                    this.Log(LogLevel.Info, "Fcy {0} Hz; the CPU runs at {1} MIPS (Renode rates are whole MIPS), peripherals at Fcy", fcy, mips);
+                }
+                ClockChanged?.Invoke(fcy);
+            }
+        }
+
+        private void SetPower(dsPIC30_PowerState state)
+        {
+            if(PowerState == state)
+            {
+                return;
+            }
+            PowerState = state;
+            PowerChanged?.Invoke(state);
+        }
+
         private void OnResetRequested(int reason)
         {
             pendingResetFlags = reason == 0 ? RconSwr : reason == 1 ? RconIopuwr : RconTrapr;
@@ -144,7 +267,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             {
                 return;
             }
-            var fwdt = ReadConfig(2);
+            var fwdt = ReadConfig(1);      // FWDT at ISA 0xF80002
             var enabled = Bit(fwdt, 15) || Bit(rcon, 5);
             var psa = new[] { 1, 8, 64, 512 }[(fwdt >> 4) & 3];
             var psb = (fwdt & 0xF) + 1;
@@ -288,6 +411,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         private ushort rcon, osccon, nvmcon, nvmadr, nvmadru, pmd1, pmd2;
         private int unlock;
+        private ushort fosc = 0xC30F;
+        private readonly ulong fixedFcy, primary, secondary;
+        private const ulong Frc = 7370000, Lprc = 512000;
         private bool started;
         private ushort pendingResetFlags;
         private Action pendingOperation;
@@ -298,6 +424,6 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private readonly ulong eepromBase, configBase;
 
         private const ushort RconPor = 1 << 0, RconBor = 1 << 1, RconIdle = 1 << 2, RconSleep = 1 << 3, RconWdto = 1 << 4,
-            RconSwr = 1 << 6, RconIopuwr = 1 << 14, RconTrapr = 1 << 15;
+            RconSwr = 1 << 6, RconExtr = 1 << 7, RconIopuwr = 1 << 14, RconTrapr = 1 << 15;
     }
 }

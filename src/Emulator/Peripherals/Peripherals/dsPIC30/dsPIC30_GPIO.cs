@@ -12,24 +12,34 @@ using Antmicro.Renode.Logging;
 namespace Antmicro.Renode.Peripherals.dsPIC30
 {
     /// <summary>
-    /// dsPIC30F I/O port: TRISx, PORTx, LATx (register at TRISx). GPIO inputs 0-15 are the pins
-    /// as driven from outside; outputs 0-15 follow LATx while the pin is an output (TRIS = 0).
-    /// PORTx reads the pin: LATx for outputs, the external level for inputs (or the CN pull-up,
-    /// or <c>idleLevel</c>, while nothing drives it). <c>cnMap</c> ("pin:cn,...") routes input
-    /// changes to the change-notification controller.
+    /// dsPIC30F I/O port: TRISx, PORTx, LATx (register at TRISx).
+    ///
+    /// GPIO inputs 0-15: the pins as driven from outside. Inputs 16-31: a peripheral output on
+    /// pin n-16 (output compare, ...): once driven it overrides TRIS and LAT for that pin.
+    /// Outputs 0-15: the pin level while the MCU drives it (TRIS = 0 or a peripheral output).
+    /// Outputs 16-31 and 32-47 mirror every pin's level (both banks), so peripheral inputs on the
+    /// pin (INTx, ICx, TxCK, ADC trigger) can be wired from the platform: `[16+n] -> intc@64`.
+    /// PORTx reads the pin: the driven level, the external level for inputs (or the CN pull-up, or
+    /// <c>idleLevel</c>, while nothing drives it); pins that <c>analog</c> (the ADC's ADPCFG) has
+    /// configured analog read 0. <c>cnMap</c> ("pin:cn,...") routes input changes to the
+    /// change-notification controller.
     /// </summary>
     public class dsPIC30_GPIOPort : dsPIC30_Sfr, INumberedGPIOOutput, IGPIOReceiver
     {
         public dsPIC30_GPIOPort(IMachine machine, ushort implementedPins = 0xFFFF, dsPIC30_ChangeNotification changeNotification = null,
-            string cnMap = "", bool idleLevel = false) : base(machine, 6)
+            string cnMap = "", bool idleLevel = false, dsPIC30_ADC12 analog = null) : base(machine, 6)
         {
             this.implemented = implementedPins;
             this.cn = changeNotification;
             this.idleLevel = idleLevel;
+            this.analog = analog;
             var c = new Dictionary<int, IGPIO>();
-            for(var i = 0; i < 16; i++)
+            for(var i = 0; i < 48; i++)
             {
                 c[i] = new GPIO();
+            }
+            for(var i = 0; i < 16; i++)
+            {
                 cnOf[i] = -1;
             }
             Connections = new ReadOnlyDictionary<int, IGPIO>(c);
@@ -52,11 +62,26 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             lat = 0;
             Array.Clear(external, 0, 16);
             Array.Clear(driven, 0, 16);
+            Array.Clear(peripheral, 0, 16);
+            Array.Clear(peripheralLevel, 0, 16);
+            lastLevel = lastDrive = lastMirror = 0;
+            foreach(var c in Connections.Values)
+            {
+                c.Unset();
+            }
             UpdateOutputs();
         }
 
         public void OnGPIO(int number, bool value)
         {
+            if(number >= 16 && number < 32)
+            {
+                var p = number - 16;
+                peripheral[p] = true;
+                peripheralLevel[p] = value;
+                UpdateOutputs();
+                return;
+            }
             if(number < 0 || number > 15)
             {
                 return;
@@ -65,10 +90,11 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             external[number] = value;
             driven[number] = true;
             var after = PinLevel(number);
-            if(before != after && cnOf[number] >= 0 && Bit(tris, number))
+            if(before != after && cnOf[number] >= 0 && Bit(tris, number) && !peripheral[number])
             {
                 cn?.PinChanged(cnOf[number]);
             }
+            UpdateMirror(number);
         }
 
         protected override ushort Read(long offset)
@@ -95,6 +121,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         private bool PinLevel(int pin)
         {
+            if(peripheral[pin])
+            {
+                return peripheralLevel[pin];
+            }
             if(!Bit(tris, pin))
             {
                 return Bit(lat, pin);
@@ -109,9 +139,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private ushort PortValue()
         {
             ushort v = 0;
+            var analogPins = analog == null ? (ushort)0 : (ushort)~analog.AnalogPins();
             for(var i = 0; i < 16; i++)
             {
-                if(Bit(implemented, i) && PinLevel(i))
+                if(Bit(implemented, i) && PinLevel(i) && !Bit(analogPins, i))
                 {
                     v |= (ushort)(1 << i);
                 }
@@ -119,24 +150,66 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             return v;
         }
 
+        // Recompute only the pins whose level or drive changed (bit-banged chain clocks write the
+        // port millions of times per second).
         private void UpdateOutputs()
         {
+            ushort drive = 0, level = 0, mirror = 0;
             for(var i = 0; i < 16; i++)
             {
-                var output = Bit(implemented, i) && !Bit(tris, i);
-                var level = output && Bit(lat, i);
-                if(Connections[i].IsSet != level)
+                if(!Bit(implemented, i))
                 {
-                    Connections[i].Set(level);
+                    continue;
+                }
+                var l = PinLevel(i);
+                if(l)
+                {
+                    mirror |= (ushort)(1 << i);
+                }
+                if(!Bit(tris, i) || peripheral[i])
+                {
+                    drive |= (ushort)(1 << i);
+                    if(l)
+                    {
+                        level |= (ushort)(1 << i);
+                    }
+                }
+            }
+            var changedOut = (ushort)((level ^ lastLevel) | (drive ^ lastDrive));
+            var changedMirror = (ushort)(mirror ^ lastMirror);
+            lastLevel = level;
+            lastDrive = drive;
+            lastMirror = mirror;
+            for(var i = 0; i < 16 && (changedOut | changedMirror) != 0; i++)
+            {
+                var bit = (ushort)(1 << i);
+                if((changedOut & bit) != 0)
+                {
+                    Connections[i].Set((level & bit) != 0);
+                }
+                if((changedMirror & bit) != 0)
+                {
+                    var l = (mirror & bit) != 0;
+                    Connections[16 + i].Set(l);
+                    Connections[32 + i].Set(l);
                 }
             }
         }
 
+        private void UpdateMirror(int pin)
+        {
+            UpdateOutputs();
+        }
+
         private ushort tris, lat;
+        private ushort lastLevel, lastDrive, lastMirror;
         private readonly ushort implemented;
         private readonly bool idleLevel;
         private readonly bool[] external = new bool[16];
         private readonly bool[] driven = new bool[16];
+        private readonly bool[] peripheral = new bool[16];
+        private readonly bool[] peripheralLevel = new bool[16];
+        private readonly dsPIC30_ADC12 analog;
         private readonly int[] cnOf = new int[16];
         private readonly dsPIC30_ChangeNotification cn;
     }

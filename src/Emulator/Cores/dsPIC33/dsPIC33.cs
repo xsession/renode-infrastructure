@@ -70,6 +70,8 @@ namespace Antmicro.Renode.Peripherals.CPU
         public event Action<uint, uint, int> TableWrite;
         /// <summary>PWRSAV: true for Sleep, false for Idle.</summary>
         public event Action<bool> PowerSave;
+        /// <summary>The CPU left Sleep/Idle (interrupt or wake-up).</summary>
+        public event Action Woken;
 
         public override void OnGPIO(int number, bool value)
         {
@@ -107,6 +109,12 @@ namespace Antmicro.Renode.Peripherals.CPU
         private void OnCpuPowerDown()
         {
             PowerSave?.Invoke(true);
+        }
+
+        [Export]
+        private void OnWake()
+        {
+            Woken?.Invoke();
         }
 
         [Export]

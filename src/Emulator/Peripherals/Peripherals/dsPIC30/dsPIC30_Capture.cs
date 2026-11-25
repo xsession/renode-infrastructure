@@ -19,7 +19,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// OCxRS each period; 111 with the fault input: GPIO input 0 low = fault, OCFLT, pin low).
     /// The pin is output "Pin". In PWM mode edges are generated only with <c>pwmEdges</c>
     /// (high-frequency PWM would cost two events per period); otherwise Pin is high while the
-    /// duty cycle is above zero and <see cref="DutyCycle"/> / <see cref="PwmFrequency"/> give the waveform.
+    /// duty cycle is above zero, <see cref="DutyCycle"/> / <see cref="PwmFrequency"/> give the waveform
+    /// and OCxRS reaches OCxR at the next period boundary, computed from the timer's count (no
+    /// per-period events). OCSIDL stops the module in Idle.
     /// </summary>
     public class dsPIC30_OutputCompare : dsPIC30_Sfr, IGPIOReceiver
     {
@@ -44,6 +46,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         {
             get
             {
+                Sync();
                 if(Mode < 6 || !timer.Running(TimerIndex) || faulted)
                 {
                     return 0;
@@ -60,6 +63,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         {
             ocrs = ocr = con = 0;
             fired = false;
+            latchPending = false;
+            timer.RequireEvents(0, this, false);
+            timer.RequireEvents(1, this, false);
             faulted = false;
             pending.Clear();
             compare.Enabled = false;
@@ -80,6 +86,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         protected override ushort Read(long offset)
         {
+            Sync();
             switch(offset)
             {
             case 0: return ocrs;
@@ -89,11 +96,37 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             }
         }
 
+        // PWM without edge events: OCxRS is copied to OCxR at the first period boundary after it was written
+        private void Sync()
+        {
+            if(Mode >= 6 && !pwmEdges && latchPending)
+            {
+                SyncTime(machine);
+            }
+            if(Mode >= 6 && !pwmEdges && latchPending && timer.Matches(TimerIndex) != latchMatches && !faulted)
+            {
+                ocr = ocrs;
+                latchPending = false;
+            }
+        }
+
+        private void UpdateEvents()
+        {
+            var need = (Mode >= 1 && Mode <= 5) || (Mode >= 6 && pwmEdges);
+            timer.RequireEvents(TimerIndex, this, need);
+            timer.RequireEvents(1 - TimerIndex, this, false);
+        }
+
         protected override void Write(long offset, ushort value, ushort mask)
         {
             switch(offset)
             {
-            case 0: ocrs = Merge(ocrs, value, mask); break;
+            case 0:
+                Sync();
+                ocrs = Merge(ocrs, value, mask);
+                latchPending = true;
+                latchMatches = timer.Matches(TimerIndex);
+                break;
             case 2: ocr = Merge(ocr, value, mask); break;
             case 4:
             {
@@ -113,11 +146,13 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                     case 0: SetPin(false); break;
                     }
                 }
+                UpdateEvents();
                 break;
             }
             }
             if(Mode >= 1 && Mode <= 5)
             {
+                SyncTime(machine);
                 Plan(timer.Counter(TimerIndex));
             }
             else if(Mode >= 6 && !pwmEdges)
@@ -270,7 +305,8 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         }
 
         private ushort ocrs, ocr, con;
-        private bool fired, faulted;
+        private bool fired, faulted, latchPending;
+        private ulong latchMatches;
         private ulong armedAt;
         private readonly bool pwmEdges;
         private readonly List<Tuple<ulong, Action, bool>> pending = new List<Tuple<ulong, Action, bool>>();
@@ -364,6 +400,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 return;
             }
             var which = (con & 0x80) != 0 ? 0 : 1;
+            SyncTime(machine);
             fifo.Enqueue((ushort)timer.Counter(which));
             if(++sinceInterrupt >= ((con >> 5) & 3) + 1)
             {

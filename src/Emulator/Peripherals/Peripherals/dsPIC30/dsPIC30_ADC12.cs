@@ -24,30 +24,55 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// ALTS alternates MUX A/B, SMPI+1 conversions per interrupt, BUFM splits the buffer.
     /// References by VCFG: AVdd/AVss (<c>referenceVoltage</c>), or AN0 (VREF+) / AN1 (VREF-).
     /// Result FORM: integer, signed integer, fractional, signed fractional.
+    /// ADRC uses the internal RC (TAD = <c>rcTad</c>, 1.5 µs typical) and keeps converting in Sleep
+    /// (its interrupt wakes the device); otherwise Sleep stops the ADC, and ADSIDL stops it in Idle.
+    /// Fcy comes from <c>system</c> (or <c>frequency</c>).
     /// </summary>
     public class dsPIC30_ADC12 : dsPIC30_Sfr, IADC, IGPIOReceiver
     {
-        public dsPIC30_ADC12(IMachine machine, ulong frequency = 30000000, double referenceVoltage = 5.0,
-            dsPIC30_TimerPair timer = null) : base(machine, 0x2C)
+        public dsPIC30_ADC12(IMachine machine, dsPIC30_SystemControl system = null, ulong frequency = 30000000,
+            double referenceVoltage = 5.0, dsPIC30_TimerPair timer = null, double rcTad = 1.5e-6) : base(machine, 0x2C)
         {
+            this.system = system;
+            this.timer = timer;
+            this.rcTad = rcTad;
             this.frequency = frequency;
+            if(system != null)
+            {
+                system.PowerChanged += state =>
+                {
+                    if(Halted)
+                    {
+                        step.Enabled = false;   // conversion abandoned; sampling restarts when running again
+                        converting = false;
+                    }
+                    else if(On && sampling && Ssrc == 7)
+                    {
+                        StartSampling();
+                    }
+                };
+            }
             avdd = (uint)(referenceVoltage * 1e6);
             IRQ = new GPIO();
             ADCContainer = new SimpleContainerHelper<IRESDSampleSource<VoltageSample>>(machine, this);
             this.RegisterDefaultChildren(machine);
-            step = new LimitTimer(machine.ClockSource, frequency, this, "adc", limit: 1, direction: Direction.Ascending,
+            step = new LimitTimer(machine.ClockSource, 1000000000, this, "adc", limit: 1, direction: Direction.Ascending,
                 workMode: WorkMode.OneShot, eventEnabled: true);
             step.LimitReached += OnStep;
             if(timer != null)
             {
                 timer.PeriodMatch += source => { if(source == 1 && Ssrc == 2) { Trigger(); } };
             }
+            AnalogPins = () => adpcfg;
             Reset();
         }
 
         public GPIO IRQ { get; }
 
         public int ADCChannelCount => 16;
+
+        /// <summary>ADPCFG: pins configured analog (bit 0) read 0 on PORTB.</summary>
+        public Func<ushort> AnalogPins { get; private set; }
 
         public SimpleContainerHelper<IRESDSampleSource<VoltageSample>> ADCContainer { get; }
 
@@ -107,6 +132,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             {
                 var v = Merge((ushort)(adcon1 | (sampling ? 2 : 0) | (done ? 1 : 0)), value, mask);
                 adcon1 = (ushort)(v & 0xA3E4);
+                timer?.RequireEvents(1, this, On && Ssrc == 2);
                 done = (v & 1) != 0;
                 var samp = (v & 2) != 0;
                 if(!On)
@@ -139,7 +165,18 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         private bool On => (adcon1 & 0x8000) != 0;
         private int Ssrc => (adcon1 >> 5) & 7;
-        private double TadCycles => ((adcon3 & 0x3F) + 1) / 2.0;
+        private ulong Fcy => system?.CpuFrequency ?? frequency;
+        private bool Rc => (adcon3 & 0x80) != 0;
+        /// <summary>TAD in seconds: Tcy (ADCS + 1) / 2, or the internal RC.</summary>
+        private double Tad => Rc ? rcTad : ((adcon3 & 0x3F) + 1) / 2.0 / Fcy;
+        private bool Halted
+        {
+            get
+            {
+                var state = system?.PowerState ?? dsPIC30_PowerState.Run;
+                return (state == dsPIC30_PowerState.Sleep && !Rc) || (state == dsPIC30_PowerState.Idle && (adcon1 & 0x2000) != 0);
+            }
+        }
 
         private void StartSampling()
         {
@@ -147,7 +184,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             if(Ssrc == 7)
             {
                 var samc = Math.Max(1, (adcon3 >> 8) & 0x1F);
-                Arm(samc * TadCycles);
+                Arm(samc * Tad);
             }
         }
 
@@ -163,14 +200,17 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         {
             sampling = false;
             converting = true;
-            Arm(14 * TadCycles);
+            Arm(14 * Tad);
         }
 
-        private void Arm(double cycles)
+        private void Arm(double seconds)
         {
             step.Enabled = false;
-            step.Frequency = frequency;
-            step.Limit = (ulong)Math.Max(1, Math.Round(cycles));
+            if(Halted)
+            {
+                return;
+            }
+            step.Limit = (ulong)Math.Max(1, Math.Round(seconds * 1e9));
             step.Value = 0;
             step.Enabled = true;
         }
@@ -257,6 +297,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private readonly ushort[] buf = new ushort[16];
         private readonly uint avdd;
         private readonly ulong frequency;
+        private readonly double rcTad;
+        private readonly dsPIC30_SystemControl system;
+        private readonly dsPIC30_TimerPair timer;
         private readonly LimitTimer step;
     }
 }

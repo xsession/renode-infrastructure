@@ -9,6 +9,8 @@ using Antmicro.Renode.Core;
 using Antmicro.Renode.Core.CAN;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals.CAN;
+using Antmicro.Renode.Peripherals.Timers;
+using Antmicro.Renode.Time;
 
 namespace Antmicro.Renode.Peripherals.dsPIC30
 {
@@ -18,15 +20,42 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// TXREQ sends the frame at once (by TXPRI, then buffer number); received frames are filtered
     /// into RXB0 (RXM0 with RXF0/RXF1; DBEN overflows into RXB1) or RXB1 (RXM1 with RXF2-RXF5).
     /// Modes (REQOP, mirrored to OPMODE at once): normal, disable, loopback, listen-only,
-    /// configuration, listen-all. Bit timing (CFG1/2) is stored only. IRQ goes to the CxIF source.
-    /// Connect to a CANHub like any ICAN.
+    /// configuration, listen-all. IRQ goes to the CxIF source. Connect to a CANHub like any ICAN.
+    /// Timing: a frame occupies the bus for its length in bits (with typical stuffing) at the bit rate of
+    /// CxCFG1/CxCFG2: TQ = 2 (BRP + 1) / Fcan, Fcan = Fcy (CANCKS = 1) or 4 Fcy; bit = 1 + (PRSEG + 1) +
+    /// (SEG1PH + 1) + SEG2 TQ. TXREQ clears and TXnIF sets when the frame has been sent; queued buffers go
+    /// one after another by TXPRI. ABAT aborts pending requests (TXABT). In Disable mode a frame on the
+    /// bus sets WAKIF instead of being received. Error counters stay 0 (no bus errors are modelled).
     /// </summary>
     public class dsPIC30_CAN : dsPIC30_Sfr, ICAN
     {
-        public dsPIC30_CAN(IMachine machine) : base(machine, 0x9C)
+        public dsPIC30_CAN(IMachine machine, dsPIC30_SystemControl system = null, ulong frequency = 30000000, bool instantTransmit = false) : base(machine, 0x9C)
         {
+            this.system = system;
+            this.frequency = frequency;
+            this.instantTransmit = instantTransmit;
             IRQ = new GPIO();
+            busTimer = new LimitTimer(machine.ClockSource, 1000000000, this, "can-tx", limit: 1, direction: Direction.Ascending,
+                workMode: WorkMode.OneShot, eventEnabled: true);
+            busTimer.LimitReached += FrameDone;
             Reset();
+        }
+
+        /// <summary>Nominal bit rate from CxCFG1/CxCFG2 in bit/s.</summary>
+        public double BitRate
+        {
+            get
+            {
+                var cfg1 = regs[0x92 / 2];
+                var cfg2 = regs[0x94 / 2];
+                var fcy = (double)(system?.CpuFrequency ?? frequency);
+                var fcan = (regs[Ctrl / 2] & 0x0800) != 0 ? fcy : 4 * fcy;
+                var tq = 2.0 * ((cfg1 & 0x3F) + 1) / fcan;
+                var prseg = (cfg2 & 7) + 1;
+                var seg1 = ((cfg2 >> 3) & 7) + 1;
+                var seg2 = (cfg2 & 0x80) != 0 ? ((cfg2 >> 8) & 7) + 1 : Math.Max(seg1, 2);
+                return 1.0 / ((1 + prseg + seg1 + seg2) * tq);
+            }
         }
 
         public GPIO IRQ { get; }
@@ -37,13 +66,21 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         {
             Array.Clear(regs, 0, regs.Length);
             regs[Ctrl / 2] = 0x0480;     // REQOP = OPMODE = configuration
+            busTimer.Enabled = false;
+            sending = -1;
             UpdateIrq(0);
         }
 
         public void OnFrameReceived(CANMessageFrame frame)
         {
             var mode = OpMode;
-            if(mode == ModeConfig || mode == ModeDisable || mode == ModeLoopback)
+            if(mode == ModeDisable)
+            {
+                regs[Intf / 2] |= 0x0040;        // WAKIF: bus activity while disabled
+                UpdateIrq(0x0040);
+                return;
+            }
+            if(mode == ModeConfig || mode == ModeLoopback)
             {
                 return;
             }
@@ -74,7 +111,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 {
                     foreach(var tx in TxCon)
                     {
-                        regs[tx / 2] &= unchecked((ushort)~0x0008);
+                        if((regs[tx / 2] & 0x0008) != 0 && Array.IndexOf(TxCon, tx) != sending)
+                        {
+                            regs[tx / 2] = (ushort)((regs[tx / 2] & ~0x0008) | 0x0040);     // TXABT
+                        }
                     }
                 }
                 regs[i] = (ushort)((v & ~0x000E) | (Icode() << 1));
@@ -106,28 +146,54 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private void TransmitPending()
         {
             var mode = OpMode;
-            if(mode == ModeConfig || mode == ModeDisable || mode == ModeListen)
+            if(sending >= 0 || mode == ModeConfig || mode == ModeDisable || mode == ModeListen)
             {
                 return;
             }
             // highest TXPRI first, then the higher buffer number
-            var order = Enumerable.Range(0, 3).Where(b => (regs[TxCon[b] / 2] & 0x0008) != 0)
-                .OrderByDescending(b => regs[TxCon[b] / 2] & 3).ThenByDescending(b => b).ToList();
-            foreach(var b in order)
+            var next = Enumerable.Range(0, 3).Where(b => (regs[TxCon[b] / 2] & 0x0008) != 0)
+                .OrderByDescending(b => regs[TxCon[b] / 2] & 3).ThenByDescending(b => b).Cast<int?>().FirstOrDefault();
+            if(next == null)
             {
-                var frame = BuildFrame(TxBase[b]);
-                regs[TxCon[b] / 2] &= unchecked((ushort)~0x0078);
-                if(mode == ModeLoopback)
-                {
-                    Receive(frame, false);
-                }
-                else
-                {
-                    FrameSent?.Invoke(frame);
-                }
-                regs[Intf / 2] |= (ushort)(1 << (2 + b));
-                UpdateIrq(1 << (2 + b));
+                return;
             }
+            sending = next.Value;
+            var frame = BuildFrame(TxBase[sending]);
+            if(instantTransmit)
+            {
+                FrameDone();
+                return;
+            }
+            var bits = (frame.ExtendedFormat ? 67 : 47) + 8 * (frame.RemoteFrame ? 0 : frame.Data.Length);
+            bits += bits / 5;            // typical bit stuffing
+            busTimer.Enabled = false;
+            busTimer.Limit = (ulong)Math.Max(1, Math.Round(bits * 1e9 / Math.Max(1, BitRate)));
+            busTimer.Value = 0;
+            busTimer.Enabled = true;
+        }
+
+        private void FrameDone()
+        {
+            var b = sending;
+            sending = -1;
+            if(b < 0 || (regs[TxCon[b] / 2] & 0x0008) == 0)
+            {
+                TransmitPending();
+                return;
+            }
+            var frame = BuildFrame(TxBase[b]);
+            regs[TxCon[b] / 2] &= unchecked((ushort)~0x0078);
+            if(OpMode == ModeLoopback)
+            {
+                Receive(frame, false);
+            }
+            else
+            {
+                FrameSent?.Invoke(frame);
+            }
+            regs[Intf / 2] |= (ushort)(1 << (2 + b));
+            UpdateIrq(1 << (2 + b));
+            TransmitPending();
         }
 
         private CANMessageFrame BuildFrame(int b)
@@ -274,6 +340,11 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         }
 
         private readonly ushort[] regs = new ushort[0x9C / 2];
+        private int sending = -1;
+        private readonly LimitTimer busTimer;
+        private readonly dsPIC30_SystemControl system;
+        private readonly ulong frequency;
+        private readonly bool instantTransmit;
 
         private const int Ctrl = 0x90, Intf = 0x96, Inte = 0x98;
         private const int ModeNormal = 0, ModeDisable = 1, ModeLoopback = 2, ModeListen = 3, ModeConfig = 4, ModeListenAll = 7;

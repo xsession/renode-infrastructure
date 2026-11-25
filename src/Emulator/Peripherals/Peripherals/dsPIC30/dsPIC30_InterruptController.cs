@@ -41,6 +41,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             }
             Array.Clear(pinState, 0, pinState.Length);
             Array.Clear(sourceState, 0, sourceState.Length);
+            foreach(var l in lazy)
+            {
+                l.Item3(false);
+            }
             Update();
         }
 
@@ -82,8 +86,34 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         public int Priority(int source) => (ipc[source / 4] >> (4 * (source % 4))) & 7;
 
+        public bool IsEnabled(int source) => (iec[source / 16] & (1 << (source % 16))) != 0;
+
+        /// <summary>
+        /// A source whose flag is computed on demand (timers while their interrupt is disabled):
+        /// <paramref name="poll"/> runs before IFS/INTTREG reads and may call <see cref="SetFlag"/>;
+        /// <paramref name="enableChanged"/> reports IEC changes of the source.
+        /// </summary>
+        public void RegisterLazySource(int source, Action poll, Action<bool> enableChanged)
+        {
+            lazy.Add(Tuple.Create(source, poll, enableChanged));
+            enableChanged(IsEnabled(source));
+        }
+
+        private void PollLazy()
+        {
+            foreach(var l in lazy)
+            {
+                l.Item2();
+            }
+        }
+
         protected override ushort Read(long offset)
         {
+            if(((offset >= 0x02 && offset <= 0x06) || offset == 0x2E) && lazy.Count > 0)
+            {
+                SyncTime(machine);
+                PollLazy();
+            }
             switch(offset)
             {
             case 0x00: return (ushort)((intcon2 & 0x801F) | ((ulong)cpu.GetRegister((int)dsPIC33Registers.DISICNT) != 0 ? 0x4000 : 0));
@@ -108,7 +138,28 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 cpu.SetAlternateVectorTable(Bit(intcon2, 15));
                 break;
             case 0x02: case 0x04: case 0x06: ifs[(offset - 0x02) / 2] = Merge(ifs[(offset - 0x02) / 2], value, mask); break;
-            case 0x0A: case 0x0C: case 0x0E: iec[(offset - 0x0A) / 2] = Merge(iec[(offset - 0x0A) / 2], value, mask); break;
+            case 0x0A: case 0x0C: case 0x0E:
+            {
+                var r = (int)(offset - 0x0A) / 2;
+                var old = iec[r];
+                iec[r] = Merge(old, value, mask);
+                var changed = old ^ iec[r];
+                if(changed != 0)
+                {
+                    foreach(var l in lazy)
+                    {
+                        if(l.Item1 / 16 == r && (changed & (1 << (l.Item1 % 16))) != 0)
+                        {
+                            if(IsEnabled(l.Item1))
+                            {
+                                l.Item2();          // catch up the flag before switching to events
+                            }
+                            l.Item3(IsEnabled(l.Item1));
+                        }
+                    }
+                }
+                break;
+            }
             case 0x2E: break;
             default:
                 if(offset >= 0x12 && offset <= 0x26)
@@ -142,6 +193,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             IRQ.Set(best >= 0);
         }
 
+        private readonly List<Tuple<int, Action, Action<bool>>> lazy = new List<Tuple<int, Action, Action<bool>>>();
         private ushort intcon2, inttreg;
         private readonly ushort[] ifs = new ushort[3];
         private readonly ushort[] iec = new ushort[3];
