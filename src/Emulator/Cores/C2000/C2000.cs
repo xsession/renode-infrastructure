@@ -1,20 +1,37 @@
-// Copyright (c) Antmicro
-// Copyright (c) 2026 C2000 interrupt extension contributors
+//
+// Copyright (c) Antmicro, (c) 2026 embeddyn contributors
 // This file is licensed under the MIT License.
-
+//
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.IO;
 
 using Antmicro.Renode.Core;
+using Antmicro.Renode.Exceptions;
 using Antmicro.Renode.Logging;
+using Antmicro.Renode.Peripherals.Bus;
+using Antmicro.Renode.Utilities;
 using Antmicro.Renode.Utilities.Binding;
 
 using Endianess = ELFSharp.ELF.Endianess;
 
 namespace Antmicro.Renode.Peripherals.CPU
 {
-    [GPIO(NumberOfInputs = 16)]
+    /// <summary>
+    /// TMS320C28x CPU with the FPU32 and VCU-I extensions (cpuType "tms320f28069"; "c28x" for
+    /// the fixed-point core only, "c28x-fpu" without the VCU). Instructions run in the
+    /// c28x_core interpreter (tlib).
+    ///
+    /// The C28x is word addressed: word address a is bus byte address 2a, so peripherals see
+    /// their 16-bit registers at byte offsets 2 x (word offset). The PC register is the bus
+    /// address; WPC is the architectural (word) program counter.
+    ///
+    /// Interrupts: GPIO inputs 0..13 are INT1..INT14, 14 DLOGINT, 15 RTOSINT (a rising edge
+    /// latches the IFR bit), 16 NMI. When an interrupt is taken the CPU asks
+    /// <see cref="VectorProvider"/> (the PIE) for the vector; without one it reads the vector
+    /// table at 0x3FFFC0 (VMAP = 1) or 0x000000.
+    /// </summary>
+    [GPIO(NumberOfInputs = 17)]
     public partial class C2000 : TranslationCPU
     {
         public C2000(string cpuType, IMachine machine) : base(cpuType, machine, Endianess.LittleEndian)
@@ -29,65 +46,157 @@ namespace Antmicro.Renode.Peripherals.CPU
         public override Endianess DisassemblyHexFormatting => Endianess.LittleEndian;
         public override List<GDBFeatureDescriptor> GDBFeatures => new List<GDBFeatureDescriptor>();
 
+        /// <summary>Bus address of word address <paramref name="word"/>.</summary>
+        public static ulong BusAddress(ulong word) => word << 1;
+
+        /// <summary>Supplies interrupt vectors (vector number -> 22-bit address, or -1).</summary>
+        public Func<int, long> VectorProvider { get; set; }
+
+        /// <summary>ST1.EALLOW: protected registers are writable.</summary>
+        public bool Eallow => (TlibC2000GetSt1() & 0x40) != 0;
+
+        public uint StatusRegister1 => TlibC2000GetSt1();
+
+        /// <summary>IDLE executed (the system control decides IDLE/STANDBY/HALT from LPMCR0).</summary>
+        public event Action Idle;
+        /// <summary>The CPU left IDLE.</summary>
+        public event Action Woken;
+        /// <summary>ESTOP0 (0) / ESTOP1 (1) executed.</summary>
+        public event Action<int> EmulationStop;
+
+        /// <summary>Pause the emulation on ESTOP0 (software breakpoint); otherwise it is a no-op.</summary>
+        public bool PauseOnEstop { get; set; }
+
         public override void OnGPIO(int number, bool value)
         {
-            if(number < 0 || number >= 16)
+            if(number < 0 || number > 16)
             {
                 this.Log(LogLevel.Warning, "C2000: GPIO index {0} out of range", number);
                 return;
             }
-            lock(pendingInterrupts)
+            lock(lineLock)
             {
-                if(value) pendingInterrupts.Add(number);
-                else pendingInterrupts.Remove(number);
-                base.OnGPIO(0, pendingInterrupts.Count != 0);
+                var old = (lines >> number) & 1;
+                lines = value ? lines | (1u << number) : lines & ~(1u << number);
+                if(value && old == 0)
+                {
+                    if(number == 16)
+                    {
+                        TlibC2000Nmi();
+                    }
+                    else
+                    {
+                        TlibC2000Raise(1u << number);
+                    }
+                }
             }
+        }
+
+        /// <summary>Latch interrupt flags directly (bit n-1 = INTn).</summary>
+        public void RaiseInterrupts(uint ifrMask)
+        {
+            TlibC2000Raise(ifrMask);
+        }
+
+        public void WakeUp()
+        {
+            TlibClearWfi();
+        }
+
+        /// <summary>
+        /// Load a TI C2000 ELF (.out, EABI): program headers carry word addresses; the segments
+        /// are written at 2 x address and the PC set to the entry point.
+        /// </summary>
+        public void LoadTIProgram(ReadFilePath path)
+        {
+            var e = File.ReadAllBytes(path);
+            if(e.Length < 52 || e[0] != 0x7F || e[1] != (byte)'E' || e[2] != (byte)'L' || e[3] != (byte)'F')
+            {
+                throw new RecoverableException("not an ELF file: " + (string)path);
+            }
+            uint Le32(int o) => (uint)(e[o] | (e[o + 1] << 8) | (e[o + 2] << 16) | (e[o + 3] << 24));
+            int Le16(int o) => e[o] | (e[o + 1] << 8);
+            var entry = Le32(24);
+            var phoff = (int)Le32(28);
+            var phnum = Le16(44);
+            var sysbus = machine.SystemBus;
+            for(var i = 0; i < phnum; i++)
+            {
+                var ph = phoff + 32 * i;
+                if(Le32(ph) != 1)
+                {
+                    continue;
+                }
+                var off = (int)Le32(ph + 4);
+                var paddr = Le32(ph + 12);
+                var filesz = (int)Le32(ph + 16);
+                if(filesz == 0)
+                {
+                    continue;
+                }
+                var data = new byte[filesz];
+                Array.Copy(e, off, data, 0, filesz);
+                sysbus.WriteBytes(data, BusAddress(paddr), context: this);
+            }
+            PC = (uint)BusAddress(entry);
         }
 
         protected override Interrupt DecodeInterrupt(int number)
         {
-            if(number >= 0 && number < 16) return Interrupt.Hard;
-            throw InvalidInterruptNumberException;
+            return Interrupt.Hard;
         }
 
         protected override string GetExceptionDescription(ulong exceptionIndex)
         {
-            return ExceptionDescriptionsMap.TryGetValue(exceptionIndex, out var result)
-                ? result : base.GetExceptionDescription(exceptionIndex);
-        }
-
-        [Export]
-        private int FindBestInterrupt()
-        {
-            lock(pendingInterrupts)
-            {
-                // Input 0 is NMI/reset-class; INT1..INT14 retain C28x priority order.
-                return pendingInterrupts.Count == 0 ? -1 : pendingInterrupts.Min();
-            }
-        }
-
-        [Export]
-        private void AcknowledgeInterrupt(int interruptNumber)
-        {
-            lock(pendingInterrupts)
-            {
-                pendingInterrupts.Remove(interruptNumber);
-                base.OnGPIO(0, pendingInterrupts.Count != 0);
-            }
-            this.NoisyLog("C2000: Acknowledged interrupt {0}", interruptNumber);
+            return exceptionIndex == 1 ? "Illegal instruction" : base.GetExceptionDescription(exceptionIndex);
         }
 
         [Export]
         private void OnCpuHalted()
         {
-            IsHalted = true;
+            Idle?.Invoke();
         }
 
         [Export]
         private void OnCpuPowerDown()
         {
-            IsHalted = true;
-            this.NoisyLog("C2000: CPU entered IDLE");
+            Idle?.Invoke();
+        }
+
+        [Export]
+        private void OnWake()
+        {
+            Woken?.Invoke();
+        }
+
+        [Export]
+        private int GetVector(int vector)
+        {
+            var provider = VectorProvider;
+            if(provider == null)
+            {
+                return -1;
+            }
+            var v = provider(vector);
+            return v < 0 ? -1 : (int)(v & 0x3FFFFF);
+        }
+
+        [Export]
+        private void OnEstop(int which)
+        {
+            this.Log(LogLevel.Info, "C2000: ESTOP{0} at 0x{1:X6}", which, (uint)GetRegister((int)C2000Registers.WPC));
+            EmulationStop?.Invoke(which);
+            if(PauseOnEstop && which == 0)
+            {
+                machine.PauseAndRequestEmulationPause();
+            }
+        }
+
+        [Export]
+        private void OnResetRequest()
+        {
+            this.Log(LogLevel.Info, "C2000: RESET instruction");
+            machine.RequestReset();
         }
 
 #pragma warning disable 649
@@ -97,16 +206,15 @@ namespace Antmicro.Renode.Peripherals.CPU
         private readonly Action TlibClearWfi;
         [Import]
         private readonly Action TlibSetWfi;
+        [Import]
+        private readonly Action<uint> TlibC2000Raise;
+        [Import]
+        private readonly Action TlibC2000Nmi;
+        [Import]
+        private readonly Func<uint> TlibC2000GetSt1;
 #pragma warning restore 649
 
-        private readonly SortedSet<int> pendingInterrupts = new SortedSet<int>();
-        private readonly Dictionary<ulong, string> ExceptionDescriptionsMap = new Dictionary<ulong, string>
-        {
-            { 0, "RESET" }, { 1, "NMI" }, { 2, "INT1" }, { 3, "INT2" },
-            { 4, "INT3" }, { 5, "INT4" }, { 6, "INT5" }, { 7, "INT6" },
-            { 8, "INT7" }, { 9, "INT8" }, { 10, "INT9" }, { 11, "INT10" },
-            { 12, "INT11" }, { 13, "INT12" }, { 14, "INT13" }, { 15, "INT14" },
-            { 63, "Undefined instruction" },
-        };
+        private uint lines;
+        private readonly object lineLock = new object();
     }
 }
