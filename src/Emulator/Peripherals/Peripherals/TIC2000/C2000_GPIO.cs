@@ -27,7 +27,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// make undriven inputs read 1. GPIOXINTnSEL selects the XINT pins (<see cref="PinChanged"/>).
     /// Control registers need EALLOW.
     /// </summary>
-    public class C2000_GPIO : C2000_Peripheral, IGPIOReceiver, INumberedGPIOOutput
+    public class C2000_GPIO : C2000_Peripheral, IGPIOReceiver, INumberedGPIOOutput, IC2000_PinSource
     {
         /// <summary>Peripheral signal names; index s is connection 128+s.</summary>
         public static readonly string[] Signals =

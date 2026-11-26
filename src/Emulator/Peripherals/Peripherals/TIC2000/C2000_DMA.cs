@@ -29,6 +29,9 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// </summary>
     public class C2000_DMA : C2000_Peripheral, IGPIOReceiver
     {
+        /// <summary>The C28x whose address map the DMA uses (needed when other CPUs share the machine).</summary>
+        public CPU.C2000 Cpu { get; set; }
+
         public C2000_DMA(IMachine machine) : base(machine, 0xE0)
         {
             CH1 = new GPIO();
@@ -331,11 +334,11 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 var dst = c.Pointers[7] & 0x3FFFFF;
                 if(wide)
                 {
-                    bus.WriteDoubleWord(2UL * (dst & ~1u), bus.ReadDoubleWord(2UL * (src & ~1u)));
+                    bus.WriteDoubleWord(2UL * (dst & ~1u), bus.ReadDoubleWord(2UL * (src & ~1u), Cpu), Cpu);
                 }
                 else
                 {
-                    bus.WriteWord(2UL * dst, bus.ReadWord(2UL * src));
+                    bus.WriteWord(2UL * dst, bus.ReadWord(2UL * src, Cpu), Cpu);
                 }
                 if(c.BurstCount == 0)
                 {

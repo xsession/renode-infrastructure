@@ -327,7 +327,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// </summary>
     public class C2000_XINT : C2000_Peripheral
     {
-        public C2000_XINT(IMachine machine, C2000_GPIO gpio = null) : base(machine, 0x10)
+        public C2000_XINT(IMachine machine, IC2000_PinSource gpio = null) : base(machine, 0x10)
         {
             XINT1 = new GPIO();
             XINT2 = new GPIO();
@@ -392,7 +392,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         private readonly ushort[] cr = new ushort[3];
         private readonly double[] edgeTime = new double[3];
-        private readonly C2000_GPIO gpio;
+        private readonly IC2000_PinSource gpio;
     }
 
     /// <summary>

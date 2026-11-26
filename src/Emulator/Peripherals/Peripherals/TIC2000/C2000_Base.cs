@@ -29,6 +29,14 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         event Action TimeBaseSyncChanged;
     }
 
+    /// <summary>A GPIO block that reports pin changes and selects the XINT1-3 source pins.</summary>
+    public interface IC2000_PinSource : IPeripheral
+    {
+        event Action<int, bool> PinChanged;
+        /// <summary>Source pin of XINT<paramref name="n"/>+1.</summary>
+        int XintSource(int n);
+    }
+
     public enum C2000_PowerMode
     {
         Run,
