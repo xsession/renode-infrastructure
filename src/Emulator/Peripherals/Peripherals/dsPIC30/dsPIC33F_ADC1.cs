@@ -37,17 +37,24 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// request); with ADDMABM = 0 (scatter/gather) the DMA offset is channel x 2^DMABL + sample index,
     /// the sample index advancing every SMPI + 1 conversions. FORM: integer, signed, fractional,
     /// signed fractional. AD1PCFGL selects digital (1) / analog (0) pins.
+    ///
+    /// <c>layout33e</c>: the dsPIC33E/PIC24E ADC (DS70621): ADC1BUF0-F at 0x00-0x1E, AD1CSSH at 0x2E
+    /// (AN16-AN31 scan), AD1CON4 ADDMAEN (bit 8), 5-bit SMPI, 6-bit CH0SA/CH0SB, no AD1PCFGL (the ports'
+    /// ANSELx registers select analog pins). With ADDMAEN = 0 results fill ADC1BUF0.. in order and the
+    /// IRQ comes after SMPI + 1 conversions, when the pointer restarts (BUFM: halves alternate, BUFS
+    /// shows the half being filled); with ADDMAEN = 1 every conversion goes to ADC1BUF0 and requests DMA.
     /// </summary>
     public class dsPIC33F_ADC1 : dsPIC30_Sfr, IADC, IGPIOReceiver, IdsPIC_DmaIndirect, IdsPIC_AnalogConfig
     {
         public dsPIC33F_ADC1(IMachine machine, IdsPIC_System system = null, ulong frequency = 40000000, double referenceVoltage = 3.3,
-            dsPIC30_TimerPair timer23 = null, dsPIC30_TimerPair timer45 = null, double rcTad = 250e-9, int inputs = 16)
+            dsPIC30_TimerPair timer23 = null, dsPIC30_TimerPair timer45 = null, double rcTad = 250e-9, int inputs = 16, bool layout33e = false)
             : base(machine, 0x34)
         {
             this.system = system;
             this.frequency = frequency;
             this.rcTad = rcTad;
             channelCount = inputs;
+            this.layout33e = layout33e;
             avdd = referenceVoltage;
             IRQ = new GPIO();
             ADCContainer = new SimpleContainerHelper<IRESDSampleSource<VoltageSample>>(machine, this);
@@ -76,14 +83,40 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         public int ADCChannelCount => channelCount;
         public SimpleContainerHelper<IRESDSampleSource<VoltageSample>> ADCContainer { get; }
 
-        public uint AnalogInputs => (uint)(~pcfgl & 0xFFFF);
+        public uint AnalogInputs => layout33e ? 0xFFFFu : (uint)(~pcfgl & 0xFFFF);
 
         public double ChannelVoltage(int channel) => this.GetVoltage(channel) / 1e6;
+
+        /// <summary>AD1CHS0 (the CTMU charges the CH0 input; the PTG writes the channel select).</summary>
+        public ushort ChannelSelect
+        {
+            get => chs0;
+            set => chs0 = (ushort)(value & (layout33e ? 0xBFBF : 0x9F9F));
+        }
+
+        /// <summary>The ANx input CH0 samples now (MUX A or B).</summary>
+        public int SampledInput => useB ? (chs0 >> 8) & (layout33e ? 0x3F : 0x1F) : chs0 & (layout33e ? 0x3F : 0x1F);
+
+        /// <summary>Raised after each conversion (the PTG waits on it).</summary>
+        public event Action ConversionDone;
 
         /// <summary>Motor-control PWM special event (SSRC = 011).</summary>
         public void SpecialEventTrigger()
         {
             if(Ssrc == 3)
+            {
+                Trigger();
+            }
+        }
+
+        /// <summary>
+        /// A trigger source by its SSRC code (<paramref name="group"/> = SSRCG): group 0: 3 PWM primary
+        /// special event, 5 PWM secondary special event, 6 CTMU; group 1: 0-2 PWM generator 1-3 trigger,
+        /// 3-6 PTGO12-PTGO15.
+        /// </summary>
+        public void SourceTrigger(int group, int ssrc)
+        {
+            if(Ssrc == ((ssrc & 7) | (group != 0 ? 8 : 0)))
             {
                 Trigger();
             }
@@ -105,7 +138,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         public override void Reset()
         {
             buf0 = 0;
-            con1 = con2 = con3 = con4 = chs123 = chs0 = pcfgl = cssl = 0;
+            Array.Clear(bufs, 0, bufs.Length);
+            bufPtr = 0;
+            upperHalf = false;
+            con1 = con2 = con3 = con4 = chs123 = chs0 = pcfgl = cssl = cssh = 0;
             sampling = converting = done = useB = false;
             conversions = 0;
             scan = 0;
@@ -116,11 +152,16 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         protected override ushort Read(long offset)
         {
+            if(layout33e && offset < 0x20)
+            {
+                return offset == 0 && Bit(con4, 8) ? buf0 : bufs[offset / 2];
+            }
             switch(offset)
             {
             case 0x00: return buf0;
+            case 0x22: return (ushort)(con2 | (layout33e && upperHalf ? 0x80 : 0));
+            case 0x2E: return cssh;
             case 0x20: return (ushort)(con1 | (sampling ? 2 : 0) | (done ? 1 : 0));
-            case 0x22: return con2;
             case 0x24: return con3;
             case 0x26: return chs123;
             case 0x28: return chs0;
@@ -163,18 +204,26 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 }
                 break;
             }
-            case 0x22: con2 = (ushort)(Merge(con2, value, mask) & 0xE7BF); conversions = 0; scan = 0; break;
+            case 0x22:
+                con2 = (ushort)(Merge(con2, value, mask) & (layout33e ? 0xE77F : 0xE7BF));
+                conversions = 0;
+                scan = 0;
+                bufPtr = 0;
+                upperHalf = false;
+                break;
             case 0x24: con3 = (ushort)(Merge(con3, value, mask) & 0x9FFF); break;
             case 0x26: chs123 = (ushort)(Merge(chs123, value, mask) & 0x0707); break;
-            case 0x28: chs0 = (ushort)(Merge(chs0, value, mask) & 0x9F9F); break;
-            case 0x2C: pcfgl = Merge(pcfgl, value, mask); break;
+            case 0x28: chs0 = (ushort)(Merge(chs0, value, mask) & (layout33e ? 0xBFBF : 0x9F9F)); break;
+            case 0x2C: if(!layout33e) { pcfgl = Merge(pcfgl, value, mask); } break;
+            case 0x2E: if(layout33e) { cssh = Merge(cssh, value, mask); } break;
             case 0x30: cssl = Merge(cssl, value, mask); break;
-            case 0x32: con4 = (ushort)(Merge(con4, value, mask) & 0x0007); break;
+            case 0x32: con4 = (ushort)(Merge(con4, value, mask) & (layout33e ? 0x0107 : 0x0007)); break;
             }
         }
 
         private bool On => Bit(con1, 15);
-        private int Ssrc => (con1 >> 5) & 7;
+        // SSRC, plus 8 with SSRCG (dsPIC33E: group 1 = PWM generator / PTG triggers)
+        private int Ssrc => ((con1 >> 5) & 7) | (layout33e && Bit(con1, 4) ? 8 : 0);
         private bool Twelve => Bit(con1, 10);
         private ulong Fcy => system?.CpuFrequency ?? frequency;
         private double Tad => Bit(con3, 15) ? rcTad : ((con3 & 0xFF) + 1.0) / Fcy;
@@ -264,13 +313,15 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             negative = Bit(chs0, useB ? 15 : 7) ? 1 : -1;
             if(Bit(con2, 10))
             {
-                var inputs = Enumerable.Range(0, 16).Where(i => (cssl & (1 << i)) != 0).ToArray();
+                var sel = (uint)cssl | ((uint)cssh << 16);
+                var inputs = Enumerable.Range(0, 32).Where(i => (sel & (1u << i)) != 0).ToArray();
                 if(inputs.Length > 0)
                 {
                     return inputs[scan++ % inputs.Length];
                 }
             }
-            return useB ? (chs0 >> 8) & 0x1F : chs0 & 0x1F;
+            var m = layout33e ? 0x3F : 0x1F;
+            return useB ? (chs0 >> 8) & m : chs0 & m;
         }
 
         private void Convert(int sh, int input, int negative)
@@ -294,15 +345,39 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             }
             buf0 = (ushort)result;
             // DMA offset: conversion order, or scatter/gather by input
-            var perInterrupt = ((con2 >> 2) & 0xF) + 1;
+            var perInterrupt = ((con2 >> 2) & (layout33e ? 0x1F : 0xF)) + 1;
+            if(layout33e && !Bit(con4, 8))
+            {
+                // result buffers ADC1BUF0-F, interrupt every SMPI + 1 conversions
+                var halfBase = Bit(con2, 1) && upperHalf ? 8 : 0;
+                bufs[(halfBase + bufPtr) & 0xF] = (ushort)result;
+                bufPtr++;
+                conversions++;
+                if(conversions % perInterrupt == 0)
+                {
+                    bufPtr = 0;
+                    if(Bit(con2, 1))
+                    {
+                        upperHalf = !upperHalf;
+                    }
+                    IRQ.Blink();
+                    ConversionDone?.Invoke();
+                }
+                return;
+            }
             var sample = conversions / perInterrupt;
             var bufferLength = 1 << (con4 & 7);
             lastOffset = Bit(con1, 12) ? conversions : input * bufferLength + (sample % bufferLength);
             conversions++;
             IRQ.Blink();                                  // AD1IF: the DMA request
+            ConversionDone?.Invoke();
         }
 
-        private ushort buf0, con1, con2, con3, con4, chs123, chs0, pcfgl, cssl;
+        private ushort buf0, con1, con2, con3, con4, chs123, chs0, pcfgl, cssl, cssh;
+        private readonly ushort[] bufs = new ushort[16];
+        private readonly bool layout33e;
+        private int bufPtr;
+        private bool upperHalf;
         private bool sampling, converting, done, useB;
         private int conversions, scan, lastOffset;
         private readonly int channelCount;

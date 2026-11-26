@@ -37,15 +37,29 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// 0011 one instruction; the 0x55/0xAA NVMKEY sequence and WREN are required (else WRERR);
     /// CodeGuard GWRP/BWRP/SWRP make writes into protected segments fail. Completion raises IRQ.
     /// PMD1-PMD3 disable modules (bits 0-47 for <see cref="ModuleDisabled"/>).
+    /// dsPIC33E layout (<c>layout33e</c>, 0x0740-0x076F): REFOCON at +0x0E and PMD1-PMD7 at +0x20
+    /// (bits 0-111); its NVM controller (NVMCON at 0x0728) is not part of this block.
+    /// Configuration words: <c>configBase</c> (ISA address) and <c>configLayout</c>, the order of the
+    /// words from there (default FBS, FSS, FGS, FOSCSEL, FOSC, FWDT, FPOR, FICD at 0xF80000; the
+    /// dsPIC33EP GM/MC/GP 2xx-6xx parts keep FICD, FPOR, FWDT, FOSC, FOSCSEL, FGS at the end of flash).
+    /// <c>powerUpTimerMs</c> >= 0 fixes the power-up delay for devices without FPOR.FPWRT.
     /// </summary>
     public class dsPIC33F_SystemControl : dsPIC30_Sfr, IdsPIC_System
     {
         public dsPIC33F_SystemControl(IMachine machine, dsPIC33 cpu, ulong cpuFrequency = 0, ulong oscillatorFrequency = 8000000,
             ulong secondaryFrequency = 32768, ulong configBase = 0xF80000, double supplyVoltage = 3.3,
-            double brownOutVoltage = 2.55, uint deviceId = 0, uint revisionId = 0, string segmentSizes = "256,2048,4096")
-            : base(machine, 0x36)
+            double brownOutVoltage = 2.55, uint deviceId = 0, uint revisionId = 0, string segmentSizes = "256,2048,4096",
+            bool layout33e = false, string configLayout = "FBS,FSS,FGS,FOSCSEL,FOSC,FWDT,FPOR,FICD", int powerUpTimerMs = -1)
+            : base(machine, layout33e ? 0x30 : 0x36)
         {
+            var words = configLayout.Split(',');
+            for(var i = 0; i < ConfigNames.Length; i++)
+            {
+                configIndex[i] = Array.FindIndex(words, w => w.Trim() == ConfigNames[i]);
+            }
+            this.powerUpTimerMs = powerUpTimerMs;
             this.cpu = cpu;
+            this.layout33e = layout33e;
             this.configBase = configBase;
             fixedFcy = cpuFrequency;
             primary = oscillatorFrequency;
@@ -96,6 +110,25 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         /// <summary>Peripheral clock Fcy in Hz.</summary>
         public ulong CpuFrequency { get; private set; }
 
+        /// <summary>PLL VCO output (FVCO = Fin x M / N1), 0 while the PLL is not the clock source.</summary>
+        public ulong VcoFrequency { get; private set; }
+
+        /// <summary>
+        /// Auxiliary clock (ACLKCON): SELACLK 0 = FVCO, 1 = an auxiliary or primary oscillator (ASRCSEL; the
+        /// auxiliary oscillator is taken to be the primary frequency), divided by APSTSCLR (111 /1 ... 001 /64,
+        /// 000 /256). Clocks the audio DAC.
+        /// </summary>
+        public ulong AuxiliaryClock
+        {
+            get
+            {
+                var src = (aclkcon & (1 << 13)) == 0 ? VcoFrequency : (ulong)primary;
+                var ps = (aclkcon >> 8) & 7;
+                var div = ps == 0 ? 256 : 1 << (7 - ps);
+                return src / (ulong)div;
+            }
+        }
+
         /// <summary>Oscillator frequency Fosc in Hz.</summary>
         public ulong OscillatorFrequency { get; private set; }
 
@@ -107,7 +140,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         public event Action<ulong> ClockChanged;
         public event Action<dsPIC30_PowerState> PowerChanged;
 
-        public bool ModuleDisabled(int bit) => bit >= 0 && bit < 48 && (pmd[bit / 16] & (1 << (bit % 16))) != 0;
+        public bool ModuleDisabled(int bit) => bit >= 0 && bit < 112 && (pmd[bit / 16] & (1 << (bit % 16))) != 0;
 
         public double SupplyVoltage
         {
@@ -185,6 +218,13 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             switch(offset)
             {
             case 0x00: return rcon;
+            case 0x0E: return layout33e ? refocon : (ushort)0;
+            case 0x20: case 0x22: case 0x24: case 0x26: case 0x28: case 0x2A: case 0x2C:
+                if(layout33e)
+                {
+                    return pmd[(offset - 0x20) / 2];
+                }
+                return offset == 0x20 ? nvmcon : (ushort)0;
             case 0x02: return (ushort)(osccon | 0x0020);       // LOCK
             case 0x04: return clkdiv;
             case 0x06: return pllfbd;
@@ -192,8 +232,6 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             case 0x0A: return aclkcon;
             case 0x10: return bsram;
             case 0x12: return ssram;
-            case 0x20: return nvmcon;
-            case 0x26: return 0;
             case 0x30: case 0x32: case 0x34: return pmd[(offset - 0x30) / 2];
             default: return 0;
             }
@@ -201,6 +239,20 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         protected override void Write(long offset, ushort value, ushort mask)
         {
+            if(layout33e && offset >= 0x20 && offset < 0x2E)
+            {
+                pmd[(offset - 0x20) / 2] = Merge(pmd[(offset - 0x20) / 2], value, mask);
+                return;
+            }
+            if(layout33e && offset == 0x0E)
+            {
+                refocon = Merge(refocon, value, mask);
+                return;
+            }
+            if(layout33e && offset >= 0x20)
+            {
+                return;
+            }
             switch(offset)
             {
             case 0x00:
@@ -282,6 +334,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             default: f = frc / (1 << ((clkdiv >> 8) & 7)); break;
             }
             OscillatorFrequency = (ulong)f;
+            VcoFrequency = pllIn > 0 ? (ulong)(pllIn * ((pllfbd & 0x1FF) + 2) / ((clkdiv & 0x1F) + 2)) : 0;
             if(pllIn > 0)
             {
                 // the PLL input must be 0.8-8 MHz and the VCO 100-200 MHz (data sheet limits)
@@ -381,7 +434,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         private void PowerUpDelay()
         {
-            var ms = new[] { 0, 2, 4, 8, 16, 32, 64, 128 }[ReadConfig(6) & 7];
+            var ms = PowerUpMs;
             if(ms == 0)
             {
                 return;
@@ -418,7 +471,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             if(brownOut)
             {
                 brownOut = false;
-                var ms = new[] { 0, 2, 4, 8, 16, 32, 64, 128 }[ReadConfig(6) & 7];
+                var ms = PowerUpMs;
                 After(Math.Max(1, (ulong)ms * 1000UL), () =>
                 {
                     pendingResetFlags = RconBor;
@@ -428,10 +481,26 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             }
         }
 
+        // index: 0 FBS, 1 FSS, 2 FGS, 3 FOSCSEL, 4 FOSC, 5 FWDT, 6 FPOR, 7 FICD; a word the device does not
+        // have (not in configLayout) reads erased
         private ushort ReadConfig(int index)
         {
-            return (ushort)(machine.SystemBus.ReadDoubleWord(dsPIC33.ProgramAddress(configBase + 2 * (ulong)index)) & 0xFFFF);
+            var at = configIndex[index];
+            if(at < 0)
+            {
+                return 0xFFFF;
+            }
+            return (ushort)(machine.SystemBus.ReadDoubleWord(dsPIC33.ProgramAddress(configBase + 2 * (ulong)at)) & 0xFFFF);
         }
+
+        /// <summary>Configuration word by function: 0 FBS, 1 FSS, 2 FGS, 3 FOSCSEL, 4 FOSC, 5 FWDT, 6 FPOR, 7 FICD.</summary>
+        public ushort ConfigurationWord(int index) => ReadConfig(index);
+
+        private int PowerUpMs => powerUpTimerMs >= 0 ? powerUpTimerMs : new[] { 0, 2, 4, 8, 16, 32, 64, 128 }[ReadConfig(6) & 7];
+
+        private static readonly string[] ConfigNames = { "FBS", "FSS", "FGS", "FOSCSEL", "FOSC", "FWDT", "FPOR", "FICD" };
+        private readonly int[] configIndex = new int[8];
+        private readonly int powerUpTimerMs;
 
         private void WriteDeviceId()
         {
@@ -572,7 +641,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private bool started, brownOut, failed, windowed;
         private double supply;
         private Action afterDelay;
-        private readonly ushort[] pmd = new ushort[3];
+        private readonly ushort[] pmd = new ushort[7];
+        private readonly bool layout33e;
+        private ushort refocon;
         private readonly Dictionary<uint, uint> latches = new Dictionary<uint, uint>();
         private readonly LimitTimer watchdog, delay;
         private readonly dsPIC33 cpu;

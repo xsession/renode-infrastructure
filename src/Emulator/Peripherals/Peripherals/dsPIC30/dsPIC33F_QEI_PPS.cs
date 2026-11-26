@@ -240,15 +240,19 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// 0 INT1, 1 INT2, 2 T2CK, 3 T3CK, 4 T4CK, 5 T5CK, 6 IC1, 7 IC2, 8 IC7, 9 IC8, 10 OCFA, 11 FLTA1,
     /// 12 FLTA2, 13 QEA1, 14 QEB1, 15 INDX1, 16 QEA2, 17 QEB2, 18 INDX2, 19 U1RX, 20 U1CTS, 21 U2RX,
     /// 22 U2CTS, 23 SDI1, 24 SCK1, 25 SS1, 26 SDI2, 27 SCK2, 28 SS2, 29 C1RX: each follows the level of
-    /// its selected RP pin. An RP pin with an output function is driven on <c>port</c> (pin n = RPn).
+    /// its selected RP pin. An RP pin with an output function is driven on <c>port</c> (pin n = RPn), or for
+    /// RPn at or above <c>highFirst</c> on <c>portHigh</c> pin n - highFirst (44-pin parts: RP16-RP25 = RC0-RC9).
     /// Writes are ignored while OSCCON.IOLOCK is set (<c>system</c>).
     /// </summary>
     public class dsPIC33F_PPS : dsPIC30_Sfr, IGPIOReceiver, INumberedGPIOOutput
     {
-        public dsPIC33F_PPS(IMachine machine, dsPIC30_GPIOPort port = null, dsPIC33F_SystemControl system = null, int pins = 16)
+        public dsPIC33F_PPS(IMachine machine, dsPIC30_GPIOPort port = null, dsPIC33F_SystemControl system = null, int pins = 16,
+            dsPIC30_GPIOPort portHigh = null, int highFirst = 16)
             : base(machine, 0x5A)
         {
             this.port = port;
+            this.portHigh = portHigh;
+            this.highFirst = highFirst;
             this.system = system;
             this.pins = pins;
             var c = new Dictionary<int, IGPIO>();
@@ -272,7 +276,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             Array.Clear(functionLevel, 0, functionLevel.Length);
             for(var n = 0; n < pins; n++)
             {
-                port?.ReleasePeripheral(n);
+                Release(n);
             }
             Route();
         }
@@ -340,21 +344,33 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         private void DriveOutputs()
         {
-            if(port == null)
-            {
-                return;
-            }
             for(var n = 0; n < pins; n++)
             {
                 var code = (n % 2 == 0 ? rpor[n / 2] : rpor[n / 2] >> 8) & 0x1F;
                 if(code == 0)
                 {
-                    port.ReleasePeripheral(n);
+                    Release(n);
+                }
+                else if(portHigh != null && n >= highFirst)
+                {
+                    portHigh.DrivePeripheral(n - highFirst, functionLevel[code]);
                 }
                 else
                 {
-                    port.DrivePeripheral(n, functionLevel[code]);
+                    port?.DrivePeripheral(n, functionLevel[code]);
                 }
+            }
+        }
+
+        private void Release(int n)
+        {
+            if(portHigh != null && n >= highFirst)
+            {
+                portHigh.ReleasePeripheral(n - highFirst);
+            }
+            else
+            {
+                port?.ReleasePeripheral(n);
             }
         }
 
@@ -370,8 +386,8 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private readonly ushort[] rpor = new ushort[13];
         private readonly bool[] pinLevel = new bool[32];
         private readonly bool[] functionLevel = new bool[32];
-        private readonly dsPIC30_GPIOPort port;
+        private readonly dsPIC30_GPIOPort port, portHigh;
         private readonly dsPIC33F_SystemControl system;
-        private readonly int pins;
+        private readonly int pins, highFirst;
     }
 }

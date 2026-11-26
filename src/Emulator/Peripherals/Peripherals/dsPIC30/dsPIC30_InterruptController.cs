@@ -17,10 +17,12 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// (INTCON1 lives in the CPU). The layout is a parameter:
     /// dsPIC30F5011 (defaults): 3 IFS/IEC, IEC at +0x0A, IPC0-10 at +0x12, INTTREG at +0x2E, INT0-4 at
     /// vectors 0, 16, 23, 36, 37;
+    /// dsPIC33E (registered at 0x0800): <c>ifsOffset: 0</c>, <c>iecOffset: 0x20</c>, <c>ipcOffset: 0x40</c>,
+    /// <c>intcon2Offset: 0xC2</c>, <c>inttregOffset: 0xC8</c> (INTCON1 at 0x08C0 belongs to the CPU);
     /// dsPIC33FJ128MC802: <c>flagRegisters: 5</c>, <c>iecOffset: 0x12</c>, <c>ipcOffset: 0x22</c>,
     /// <c>ipcCount: 19</c>, <c>inttregOffset: 0x5E</c>, <c>intPins: "0,20,29"</c>, <c>size: 0x60</c>.
     /// GPIO inputs 0..sources-1 are the interrupt sources in vector order: a rising edge sets the flag.
-    /// Inputs 128.. (or 64.. when that is above the sources) are the INTx pins, edge-selected by
+    /// Inputs 128.. (<c>pinInputBase</c>; or 64.. when that is above the sources) are the INTx pins, edge-selected by
     /// INTCON2.INTxEP. The highest-priority pending, enabled source (ties: lower vector) is published
     /// to the CPU. <see cref="SourceEvent"/> reports every hardware flag event (the dsPIC33F DMA
     /// controller triggers on them).
@@ -29,8 +31,11 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     {
         public dsPIC30_InterruptController(IMachine machine, dsPIC33 cpu, int sources = 48, int flagRegisters = 3,
             int iecOffset = 0x0A, int ipcOffset = 0x12, int ipcCount = 11, int inttregOffset = 0x2E,
-            string intPins = "0,16,23,36,37", long size = 0x30) : base(machine, size)
+            string intPins = "0,16,23,36,37", long size = 0x30, int ifsOffset = 2, int intcon2Offset = 0, int pinInputBase = 128) : base(machine, size)
         {
+            PinInputBase = pinInputBase;
+            this.ifsOffset = ifsOffset;
+            this.intcon2Offset = intcon2Offset;
             this.cpu = cpu;
             this.sources = Math.Min(sources, 16 * flagRegisters);
             this.iecOffset = iecOffset;
@@ -51,8 +56,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         /// <summary>A peripheral raised source n (whether or not its interrupt is enabled).</summary>
         public event Action<int> SourceEvent;
 
-        /// <summary>First GPIO input number of the INTx pins (64 is also accepted when it is above the sources).</summary>
-        public const int PinInputBase = 128;
+        /// <summary>First GPIO input number of the INTx pins (<c>pinInputBase</c>, default 128; 64 is also
+        /// accepted when it is above the sources). Devices with more than 128 sources use 256.</summary>
+        public int PinInputBase { get; }
 
         public override void Reset()
         {
@@ -137,7 +143,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             }
         }
 
-        private int FlagIndex(long offset) => offset >= 2 && offset < 2 + 2 * ifs.Length ? (int)(offset - 2) / 2 : -1;
+        private int FlagIndex(long offset) => offset >= ifsOffset && offset < ifsOffset + 2 * ifs.Length ? (int)(offset - ifsOffset) / 2 : -1;
         private int EnableIndex(long offset) => offset >= iecOffset && offset < iecOffset + 2 * iec.Length ? (int)(offset - iecOffset) / 2 : -1;
         private int PriorityIndex(long offset) => offset >= ipcOffset && offset < ipcOffset + 2 * ipc.Length ? (int)(offset - ipcOffset) / 2 : -1;
 
@@ -148,7 +154,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
                 SyncTime(machine);
                 PollLazy();
             }
-            if(offset == 0)
+            if(offset == intcon2Offset)
             {
                 return (ushort)((intcon2 & intconMask) | ((ulong)cpu.GetRegister((int)dsPIC33Registers.DISICNT) != 0 ? 0x4000 : 0));
             }
@@ -175,7 +181,7 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         protected override void Write(long offset, ushort value, ushort mask)
         {
             int i;
-            if(offset == 0)
+            if(offset == intcon2Offset)
             {
                 intcon2 = (ushort)(Merge(intcon2, value, mask) & intconMask);
                 cpu.SetAlternateVectorTable(Bit(intcon2, 15));
@@ -238,9 +244,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private readonly ushort intconMask;
         private readonly ushort[] ifs, iec, ipc;
         private readonly bool[] pinState;
-        private readonly bool[] sourceState = new bool[128];
+        private readonly bool[] sourceState = new bool[256];
         private readonly int[] intPins;
         private readonly int sources, iecOffset, ipcOffset, inttregOffset;
+        private readonly int ifsOffset, intcon2Offset;
         private readonly dsPIC33 cpu;
     }
 }

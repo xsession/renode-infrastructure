@@ -558,4 +558,172 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private ushort con, xor, wdat;
         private readonly Queue<ushort> fifo = new Queue<ushort>();
     }
+    /// <summary>
+    /// dsPIC33F audio DAC (DAC1, MC804/GP804 parts) at 0x03F0: DAC1CON (DACEN, DACSIDL, AMPON, FORM signed,
+    /// DACFDIV), DAC1STAT (per channel: OEN, MVOEN, ITYPE, FULL, EMPTY), DAC1DFLT, DAC1RDAT, DAC1LDAT.
+    /// Writes to the data registers enter 4-word FIFOs. While DACEN, each channel outputs one sample every
+    /// 256 DAC clocks (DACCLK = auxiliary clock / (DACFDIV + 1), see dsPIC33F_SystemControl.AuxiliaryClock);
+    /// an empty FIFO outputs DAC1DFLT. Interrupts (outputs RightIRQ/LeftIRQ, pulses): ITYPE 0 when the FIFO
+    /// becomes empty, 1 when it has room. Output samples are recorded per channel (<see cref="Samples"/>,
+    /// <see cref="SampleCount"/>, <see cref="Voltage"/>: 16-bit code to 0..AVDD, signed codes centred).
+    /// </summary>
+    public class dsPIC33F_DAC : dsPIC30_Sfr
+    {
+        public dsPIC33F_DAC(IMachine machine, dsPIC33F_SystemControl system = null, double supply = 3.3) : base(machine, 0x10)
+        {
+            this.system = system;
+            this.supply = supply;
+            RightIRQ = new GPIO();
+            LeftIRQ = new GPIO();
+            timer = new LimitTimer(machine.ClockSource, 1000000, this, "dac", limit: 1, workMode: WorkMode.Periodic, eventEnabled: true);
+            timer.LimitReached += Sample;
+            Reset();
+        }
+
+        public GPIO RightIRQ { get; }
+        public GPIO LeftIRQ { get; }
+
+        /// <summary>Samples output so far on channel 0 (right) or 1 (left).</summary>
+        public int SampleCount(int channel) => recorded[channel].Count;
+
+        /// <summary>The last <paramref name="count"/> output codes of a channel, hex, oldest first.</summary>
+        public string Samples(int channel, int count = 16)
+        {
+            var l = recorded[channel];
+            return string.Join(" ", l.GetRange(Math.Max(0, l.Count - count), Math.Min(count, l.Count)).ConvertAll(x => x.ToString("X4")));
+        }
+
+        /// <summary>Output voltage of a channel for its last sample.</summary>
+        public double Voltage(int channel)
+        {
+            var l = recorded[channel];
+            if(l.Count == 0)
+            {
+                return 0;
+            }
+            var code = l[l.Count - 1];
+            var frac = Bit(con, 8) ? ((short)code + 32768) / 65535.0 : code / 65535.0;
+            return frac * supply;
+        }
+
+        /// <summary>Current sample rate in Hz (0 while disabled).</summary>
+        public double SampleRate => Bit(con, 15) ? DacClock / 256.0 : 0;
+
+        public override void Reset()
+        {
+            con = 0;
+            stat = 0;
+            dflt = 0;
+            fifo[0].Clear();
+            fifo[1].Clear();
+            recorded[0].Clear();
+            recorded[1].Clear();
+            timer.Enabled = false;
+        }
+
+        protected override ushort Read(long offset)
+        {
+            switch(offset)
+            {
+            case 0x0: return con;
+            case 0x2: return Status();
+            case 0x4: return dflt;
+            default: return 0;
+            }
+        }
+
+        protected override void Write(long offset, ushort value, ushort mask)
+        {
+            switch(offset)
+            {
+            case 0x0:
+                con = (ushort)(Merge(con, value, mask) & 0xB17F);
+                Restart();
+                break;
+            case 0x2: stat = (ushort)(Merge(stat, value, mask) & 0xA4A4); break;
+            case 0x4: dflt = Merge(dflt, value, mask); break;
+            case 0x6: Push(0, value); break;
+            case 0x8: Push(1, value); break;
+            }
+        }
+
+        private double DacClock => (system?.AuxiliaryClock ?? 0) / (double)((con & 0x7F) + 1);
+
+        private ushort Status()
+        {
+            ushort v = stat;
+            for(var ch = 0; ch < 2; ch++)
+            {
+                var shift = ch == 0 ? 0 : 8;
+                if(fifo[ch].Count == 0)
+                {
+                    v |= (ushort)(1 << shift);
+                }
+                if(fifo[ch].Count >= Depth)
+                {
+                    v |= (ushort)(2 << shift);
+                }
+            }
+            return v;
+        }
+
+        private void Push(int ch, ushort value)
+        {
+            if(fifo[ch].Count < Depth)
+            {
+                fifo[ch].Enqueue(value);
+            }
+        }
+
+        private void Restart()
+        {
+            timer.Enabled = false;
+            var rate = SampleRate;
+            if(rate <= 0)
+            {
+                if(Bit(con, 15))
+                {
+                    this.Log(LogLevel.Warning, "DAC enabled without an auxiliary clock (ACLKCON / PLL)");
+                }
+                return;
+            }
+            timer.Frequency = Math.Max(1UL, (ulong)Math.Round(rate));
+            timer.Limit = 1;
+            timer.Enabled = true;
+        }
+
+        private void Sample()
+        {
+            for(var ch = 0; ch < 2; ch++)
+            {
+                var enabled = Bit(stat, ch == 0 ? 7 : 15);
+                if(!enabled)
+                {
+                    continue;
+                }
+                var hadData = fifo[ch].Count > 0;
+                var code = hadData ? fifo[ch].Dequeue() : dflt;
+                var l = recorded[ch];
+                l.Add(code);
+                if(l.Count > 65536)
+                {
+                    l.RemoveRange(0, 32768);
+                }
+                var itype = Bit(stat, ch == 0 ? 2 : 10);
+                var fire = itype ? fifo[ch].Count < Depth : hadData && fifo[ch].Count == 0;
+                if(fire)
+                {
+                    (ch == 0 ? RightIRQ : LeftIRQ).Blink();
+                }
+            }
+        }
+
+        private const int Depth = 4;
+        private readonly dsPIC33F_SystemControl system;
+        private readonly double supply;
+        private readonly LimitTimer timer;
+        private readonly Queue<ushort>[] fifo = { new Queue<ushort>(), new Queue<ushort>() };
+        private readonly List<ushort>[] recorded = { new List<ushort>(), new List<ushort>() };
+        private ushort con, stat, dflt;
+    }
 }

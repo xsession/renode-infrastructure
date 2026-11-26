@@ -24,14 +24,22 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
     /// <c>idleLevel</c>, while nothing drives it); pins that <c>analog</c> (the ADC's ADPCFG) has
     /// configured analog read 0. <c>cnMap</c> ("pin:cn,...") routes input changes to the
     /// change-notification controller.
+    ///
+    /// dsPIC33E layout (<c>layout33e</c>): TRISx, PORTx, LATx, ODCx, CNENx, CNPUx, CNPDx, ANSELx in one
+    /// 16-byte block. Change notification is per pin: an enabled pin's input change pulses
+    /// <see cref="CnIRQ"/> (connect every port to the CN interrupt). CNPU/CNPD pull an undriven input
+    /// high/low; ANSEL pins (reset <c>analogPinsMask</c>) read 0.
     /// </summary>
     public class dsPIC30_GPIOPort : dsPIC30_Sfr, INumberedGPIOOutput, IGPIOReceiver
     {
         public dsPIC30_GPIOPort(IMachine machine, ushort implementedPins = 0xFFFF, dsPIC30_ChangeNotification changeNotification = null,
             string cnMap = "", bool idleLevel = false, IdsPIC_AnalogConfig analog = null, bool openDrainRegister = false,
-            string analogMap = "")
-            : base(machine, openDrainRegister ? 8 : 6)
+            string analogMap = "", bool layout33e = false, ushort analogPinsMask = 0)
+            : base(machine, layout33e ? 0x10 : openDrainRegister ? 8 : 6)
         {
+            this.layout33e = layout33e;
+            this.anselReset = analogPinsMask;
+            CnIRQ = new GPIO();
             this.implemented = implementedPins;
             this.cn = changeNotification;
             this.idleLevel = idleLevel;
@@ -65,6 +73,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
 
         public IReadOnlyDictionary<int, IGPIO> Connections { get; }
 
+        /// <summary>dsPIC33E change notification (a pulse per enabled pin change).</summary>
+        public GPIO CnIRQ { get; }
+
         /// <summary>Pin levels as the MCU sees them (PORTx).</summary>
         public ushort Pins => PortValue();
 
@@ -73,6 +84,8 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             tris = implemented;
             lat = 0;
             odc = 0;
+            cnen = cnpu = cnpd = 0;
+            ansel = (ushort)(anselReset & implemented);
             Array.Clear(external, 0, 16);
             Array.Clear(driven, 0, 16);
             Array.Clear(peripheral, 0, 16);
@@ -128,6 +141,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             {
                 cn?.PinChanged(cnOf[number]);
             }
+            if(layout33e && before != after && Bit(cnen, number) && Bit(tris, number) && !peripheral[number])
+            {
+                CnIRQ.Blink();
+            }
             UpdateMirror(number);
         }
 
@@ -139,6 +156,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             case 2: return PortValue();
             case 4: return lat;
             case 6: return odc;
+            case 8: return layout33e ? cnen : (ushort)0;
+            case 0xA: return layout33e ? cnpu : (ushort)0;
+            case 0xC: return layout33e ? cnpd : (ushort)0;
+            case 0xE: return layout33e ? ansel : (ushort)0;
             default: return 0;
             }
         }
@@ -151,6 +172,10 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             case 2:
             case 4: lat = (ushort)(Merge(lat, value, mask) & implemented); break;
             case 6: odc = (ushort)(Merge(odc, value, mask) & implemented); break;
+            case 8: if(layout33e) { cnen = (ushort)(Merge(cnen, value, mask) & implemented); } break;
+            case 0xA: if(layout33e) { cnpu = (ushort)(Merge(cnpu, value, mask) & implemented); } break;
+            case 0xC: if(layout33e) { cnpd = (ushort)(Merge(cnpd, value, mask) & implemented); } break;
+            case 0xE: if(layout33e) { ansel = (ushort)(Merge(ansel, value, mask) & implemented); } break;
             }
             UpdateOutputs();
         }
@@ -169,14 +194,18 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
             {
                 return external[pin];
             }
+            if(layout33e)
+            {
+                return Bit(cnpu, pin) || (!Bit(cnpd, pin) && idleLevel);
+            }
             return (cnOf[pin] >= 0 && cn != null && cn.PullUp(cnOf[pin])) || idleLevel;
         }
 
         private ushort PortValue()
         {
             ushort v = 0;
-            ushort analogPins = 0;
-            if(analog != null)
+            ushort analogPins = layout33e ? ansel : (ushort)0;
+            if(analog != null && !layout33e)
             {
                 var inputs = analog.AnalogInputs;
                 for(var i = 0; i < 16; i++)
@@ -261,6 +290,9 @@ namespace Antmicro.Renode.Peripherals.dsPIC30
         private readonly IdsPIC_AnalogConfig analog;
         private readonly int[] anOf = new int[16];
         private readonly int[] cnOf = new int[16];
+        private readonly bool layout33e;
+        private readonly ushort anselReset;
+        private ushort cnen, cnpu, cnpd, ansel;
         private readonly dsPIC30_ChangeNotification cn;
     }
 
