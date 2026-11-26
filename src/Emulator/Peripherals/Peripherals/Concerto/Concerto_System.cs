@@ -355,6 +355,9 @@ namespace Antmicro.Renode.Peripherals.Concerto
     /// CRESCNF.M3RSnIN releases the C28 (the C-Boot ROM of <see cref="Concerto_IPC"/> starts) and clearing
     /// it holds the C28 in reset; ACIBRESET releases the analog subsystem. NMI flags raise the M3 NMI
     /// (output <c>nmi</c>, the NVIC); the NMI watchdog is not modelled (MNMIWDCNT stays 0).
+    /// SERPLOOP connects <c>Uart4</c> and <c>Scia</c> (bit 8: each one's transmitted characters reach the
+    /// other's receiver) and <c>Ssi3</c> and <c>Spia</c> (bits 1:0 = 10: SSI3 master, SPI-A slave; 11: SPI-A
+    /// master, SSI3 slave), frame by frame.
     /// </summary>
     [AllowedTranslations(AllowedTranslation.ByteToDoubleWord | AllowedTranslation.WordToDoubleWord)]
     public class Concerto_SysConfig : IDoubleWordPeripheral, IKnownSize
@@ -369,6 +372,10 @@ namespace Antmicro.Renode.Peripherals.Concerto
         public long Size => 0x200;
         public bool WriteAllowed => mwrallow == 0xA5A5A5A5;
         public Concerto_IPC Ipc { get; set; }
+        public Concerto_UART Uart4 { get; set; }
+        public C2000_SCI Scia { get; set; }
+        public Concerto_SSI Ssi3 { get; set; }
+        public C2000_SPI Spia { get; set; }
         public bool AnalogReleased => (crescnf & (1u << 17)) != 0;
 
         public void Reset()
@@ -380,6 +387,7 @@ namespace Antmicro.Renode.Peripherals.Concerto
             mnmiflg = 0;
             mnmiwdprd = 0xFFFF;
             serploop = 0;
+            ApplyLoopback();
             UpdateNmi();
         }
 
@@ -407,7 +415,7 @@ namespace Antmicro.Renode.Peripherals.Concerto
             case 0x09C: return 0x0000000F;                          // CCNF3
             case 0x0A0: return 0x00000007;                          // CCNF4: C28 flash 512 KB
             case 0x0B0: return 0x000000FF;                          // MEMCNF: S0-S7
-            case 0x100: return WriteAllowed ? 1u : 0u;
+            case 0x100: return mwrallow;     // the value written (driverlib saves and restores it)
             case 0x104: return mlock;
             case 0x180: return mnmicfg;
             case 0x184: return mnmiflg;
@@ -441,7 +449,7 @@ namespace Antmicro.Renode.Peripherals.Concerto
                 }
                 break;
             }
-            case 0x088: serploop = value & 0xF; break;
+            case 0x088: serploop = value & 0x103; ApplyLoopback(); break;
             case 0x104: mlock |= value & 1; break;
             case 0x180: mnmicfg |= value & 0x201; break;    // NMIE is set-only
             case 0x188: mnmiflg &= ~value; if((mnmiflg & ~1u) == 0) { mnmiflg = 0; } UpdateNmi(); break;
@@ -463,6 +471,34 @@ namespace Antmicro.Renode.Peripherals.Concerto
         private readonly IMachine machine;
         private readonly IGPIOReceiver nmi;
         private bool nmiLevel;
+        private void ApplyLoopback()
+        {
+            var uart = (serploop & 0x100) != 0 && Uart4 != null && Scia != null;
+            if(uart != uartLinked)
+            {
+                Uart4.PaceTransmit = uart;
+                if(uart)
+                {
+                    Uart4.CharReceived += Scia.WriteChar;
+                    Scia.CharReceived += Uart4.WriteChar;
+                }
+                else
+                {
+                    Uart4.CharReceived -= Scia.WriteChar;
+                    Scia.CharReceived -= Uart4.WriteChar;
+                }
+                uartLinked = uart;
+            }
+            if(Ssi3 != null && Spia != null)
+            {
+                var mode = serploop & 3;
+                var spia = Spia;
+                Ssi3.WordPeer = mode == 2 ? (Func<uint, uint>)(w => spia.SlaveTransfer((ushort)w)) : null;
+                Spia.LoopbackPeer = mode == 3 ? Ssi3.SlaveHighByteFirst : null;
+            }
+        }
+
+        private bool uartLinked;
         private uint crescnf, mwrallow, mlock, mnmicfg, mnmiflg, mnmiwdprd, serploop;
     }
 
@@ -953,6 +989,46 @@ namespace Antmicro.Renode.Peripherals.Concerto
     }
 
     /// <summary>
+    /// M3 RAM configuration (SPRUH22 5.2.1, 0x400FB200; the C28 reads it through <c>Concerto_C28Window</c>,
+    /// where CSxMSEL lines up with MSxMSEL): register storage, plus RAM initialisation: writing a RAMINIT bit
+    /// (even bits of CxRTESTINIT1 0x40, MSxRTESTINIT1 0x50, MTOCCRTESTINIT1 0x60) sets the matching INITDONE
+    /// bit (CxRINITDONE1 0x70, MSxRINITDONE1 0x78, MTOCRINITDONE 0x88) at once; RAMINIT bits read 0. The RAM
+    /// contents are not cleared.
+    /// </summary>
+    public class Concerto_RAMConfig : IDoubleWordPeripheral, IKnownSize, IConcertoC28View
+    {
+        public long Size => 0x200;
+
+        public void Reset()
+        {
+            values.Clear();
+        }
+
+        public uint ReadDoubleWord(long offset) => values.TryGetValue(offset & ~3L, out var v) ? v : 0;
+
+        public void WriteDoubleWord(long offset, uint value)
+        {
+            offset &= ~3L;
+            long done;
+            switch(offset)
+            {
+            case 0x40: done = 0x70; break;
+            case 0x50: done = 0x78; break;
+            case 0x60: done = 0x88; break;
+            case 0x70: case 0x78: case 0x88: return;     // read-only
+            default: values[offset] = value; return;
+            }
+            values[offset] = value & ~0x55555555u;
+            values[done] = ReadDoubleWord(done) | (value & 0x55555555u);
+        }
+
+        public uint C28Read(long offset) => ReadDoubleWord(offset);
+        public void C28Write(long offset, uint value, uint mask) => WriteDoubleWord(offset, (ReadDoubleWord(offset) & ~mask) | (value & mask));
+
+        private readonly Dictionary<long, uint> values = new Dictionary<long, uint>();
+    }
+
+    /// <summary>
     /// Stand-in for the M-Boot ROM (SPRUH22 6.4), written into <c>memory</c> (the ROM at 0x0, dual-mapped at
     /// 0x01000000) on every reset: the vector table (initial SP 0x20004000, reset 0x41, other exceptions a
     /// loop at 0x5B) and boot-to-flash code that unlocks MWRALLOW, releases the C28 and the analog
@@ -996,5 +1072,65 @@ namespace Antmicro.Renode.Peripherals.Concerto
         };
 
         private readonly MappedMemory memory;
+    }
+
+    /// <summary>
+    /// Stand-in for the C28 analog subsystem functions of the C-Boot ROM (SPRUH22 10.5.1), written when the
+    /// platform is created (MappedMemory keeps its contents over machine resets, so they survive): C28 code at word 0x3F8100 of <c>bootRom</c> (the C-Boot ROM at 0x3F8000) and the function
+    /// pointers in <c>otp</c> (TI OTP at word 0x240200) that F28M35x_GlobalPrototypes.h calls through:
+    /// AnalogClockEnable (0x240214), AnalogClockDisable (0x240216), ReadAnalogClockStatus (0x240218),
+    /// InitAnalogSystemClock (0x24021E, returns 0xA005) and Device_Cal (0x240220, returns at once).
+    /// AnalogConfig1/2 are kept at words 0x3F80F0/0x3F80F1; enabling succeeds at once (returns 0).
+    /// The ADC trim values that the real Device_Cal loads are not modelled.
+    /// </summary>
+    public class Concerto_CBootROM : IPeripheral
+    {
+        public Concerto_CBootROM(MappedMemory bootRom, MappedMemory otp)
+        {
+            this.bootRom = bootRom;
+            this.otp = otp;
+            Reset();
+        }
+
+        public void Reset()
+        {
+            void Words(MappedMemory m, long word, ushort[] w)
+            {
+                var b = new byte[2 * w.Length];
+                for(var i = 0; i < w.Length; i++)
+                {
+                    b[2 * i] = (byte)w[i];
+                    b[2 * i + 1] = (byte)(w[i] >> 8);
+                }
+                m.WriteBytes(2 * word, b, 0, b.Length);
+            }
+            Words(bootRom, 0x0F0, new ushort[] { 0, 0 });
+            Words(bootRom, 0x100, Stub);
+            var table = new ushort[0x0E];
+            void Pointer(int word, uint target)
+            {
+                table[word - 0x14] = (ushort)target;
+                table[word - 0x14 + 1] = (ushort)(target >> 16);
+            }
+            Pointer(0x14, 0x3F8100);
+            Pointer(0x16, 0x3F8109);
+            Pointer(0x18, 0x3F8113);
+            Pointer(0x1E, 0x3F811B);
+            Pointer(0x20, 0x3F811E);
+            Words(otp, 0x14, table);
+        }
+
+        // cl2000/asm2000 (tools/concerto/README.md): enable/disable OR/AND the mask into the selected
+        // AnalogConfig word, read returns it, init returns 0xA005, Device_Cal returns
+        private static readonly ushort[] Stub =
+        {
+            0x8f3f, 0x80f0, 0x5201, 0x6103, 0x8f3f, 0x80f1, 0x99c4, 0x9a00, 0x0006,
+            0x8f3f, 0x80f0, 0x5201, 0x6103, 0x8f3f, 0x80f1, 0xff5f, 0xc1c4, 0x9a00, 0x0006,
+            0x8f3f, 0x80f0, 0x5201, 0x6103, 0x8f3f, 0x80f1, 0x92c4, 0x0006,
+            0x28a9, 0xa005, 0x0006,
+            0x0006
+        };
+
+        private readonly MappedMemory bootRom, otp;
     }
 }

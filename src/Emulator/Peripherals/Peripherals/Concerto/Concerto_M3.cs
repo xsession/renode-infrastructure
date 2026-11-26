@@ -78,6 +78,18 @@ namespace Antmicro.Renode.Peripherals.Concerto
             Update(number);
         }
 
+        /// <summary>Jumper: pin <paramref name="to"/> follows the level of pin <paramref name="from"/> (as its
+        /// external level), as the examples' board wiring does.</summary>
+        public void Wire(int from, int to)
+        {
+            if(from < 0 || from >= Count || to < 0 || to >= Count || from == to)
+            {
+                return;
+            }
+            wires.Add(Tuple.Create(from, to));
+            OnGPIO(to, level[from]);
+        }
+
         /// <summary>Stop driving pin <paramref name="pin"/> from outside.</summary>
         public void Release(int pin)
         {
@@ -86,6 +98,8 @@ namespace Antmicro.Renode.Peripherals.Concerto
         }
 
         public bool PinLevel(int pin) => level[pin];
+
+        private readonly List<Tuple<int, int>> wires = new List<Tuple<int, int>>();
         public bool C28Owns(int pin) => c28Owned[pin];
 
         public void SetOwner(int pin, bool c28)
@@ -190,6 +204,13 @@ namespace Antmicro.Renode.Peripherals.Concerto
                 l.Add(machine.ElapsedVirtualTime.TimeElapsed.TotalSeconds);
             }
             PinChanged?.Invoke(pin, v);
+            foreach(var w in wires)
+            {
+                if(w.Item1 == pin)
+                {
+                    OnGPIO(w.Item2, level[pin]);
+                }
+            }
         }
 
         private readonly IMachine machine;
@@ -420,7 +441,9 @@ namespace Antmicro.Renode.Peripherals.Concerto
     /// (1/8 .. 7/8 of the 16-entry FIFOs), IM/RIS/MIS/ICR (RX 4, TX 5, RT 6, FE 7, PE 8, BE 9, OE 10),
     /// DMACTL (RXDMAE, TXDMAE, DMAERR: outputs DmaRx/DmaTx, high while a request is pending; burst
     /// requests at the FIFO level, single requests for any data/space), LIN registers (stored).
-    /// Characters leave at once (no bit timing); the receive timeout fires 32 bit times after the last
+    /// Characters leave at once (no bit timing), except in loopback (LBE): there they wait in the TX FIFO
+    /// and come back one per frame time (start + data + parity + stop bits at the baud rate), so
+    /// uDMA-driven loopback runs at the line rate (likewise with <c>PaceTransmit</c>). The receive timeout fires 32 bit times after the last
     /// character while data stays below the trigger level. IRQ = MIS != 0, pulsed when a uDMA transfer of
     /// this UART completes (<see cref="DmaDone"/>).
     /// </summary>
@@ -439,8 +462,13 @@ namespace Antmicro.Renode.Peripherals.Concerto
             IRQ = new GPIO();
             DmaRx = new GPIO();
             DmaTx = new GPIO();
-            timeout = new LimitTimer(machine.ClockSource, 1000000, this, "rt", limit: 1, workMode: WorkMode.OneShot, eventEnabled: true);
+            // counting up from 0: LimitTimer.Value may not exceed the constructor limit
+            timeout = new LimitTimer(machine.ClockSource, 1000000, this, "rt", limit: 1, direction: Direction.Ascending,
+                workMode: WorkMode.OneShot, eventEnabled: true);
             timeout.LimitReached += () => { ris |= 1u << 6; Update(); };
+            frameTimer = new LimitTimer(machine.ClockSource, 1000000000, this, "frame", limit: 1, direction: Direction.Ascending,
+                workMode: WorkMode.OneShot, eventEnabled: true);
+            frameTimer.LimitReached += OnFrame;
             Reset();
         }
 
@@ -448,6 +476,9 @@ namespace Antmicro.Renode.Peripherals.Concerto
         public GPIO IRQ { get; }
         public GPIO DmaRx { get; }
         public GPIO DmaTx { get; }
+
+        /// <summary>Send characters at the baud rate instead of at once (set for the SERPLOOP link to SCI-A).</summary>
+        public bool PaceTransmit { get; set; }
 
         public override Bits StopBits => (lcrh & 8) != 0 ? Bits.Two : Bits.One;
         public override Parity ParityBit => (lcrh & 2) == 0 ? Parity.None : (lcrh & 4) != 0 ? Parity.Even : Parity.Odd;
@@ -472,6 +503,8 @@ namespace Antmicro.Renode.Peripherals.Concerto
             rsr = 0;
             lctl = lss = ltim = 0;
             timeout.Enabled = false;
+            frameTimer.Enabled = false;
+            txq.Clear();
             Update();
         }
 
@@ -516,7 +549,18 @@ namespace Antmicro.Renode.Peripherals.Concerto
             case 0x018:
             {
                 uint fr = 0;
-                fr |= 1u << 7;                      // TXFE: characters leave at once
+                if(txq.Count == 0)
+                {
+                    fr |= 1u << 7;                  // TXFE (characters leave at once outside loopback)
+                }
+                if(txq.Count >= Depth)
+                {
+                    fr |= 1u << 5;                  // TXFF
+                }
+                if(txq.Count > 0 || frameTimer.Enabled)
+                {
+                    fr |= 1u << 3;                  // BUSY
+                }
                 if(Count == 0)
                 {
                     fr |= 1u << 4;                  // RXFE
@@ -622,18 +666,53 @@ namespace Antmicro.Renode.Peripherals.Concerto
             {
                 return;     // UARTEN and TXE
             }
-            if((ctl & (1u << 7)) != 0)
+            if((ctl & (1u << 7)) != 0 || PaceTransmit)
             {
-                Receive(value);
+                if(txq.Count < Depth)
+                {
+                    txq.Enqueue(value);     // loopback (or an on-chip link): sent at the line rate
+                }
+                StartFrame();
+                Update();
+                return;
             }
-            else
-            {
-                TransmitCharacter(value);
-            }
+            TransmitCharacter(value);
             ris |= 1u << 5;     // the TX FIFO passed its level (it empties at once)
             Update();
         }
 
+        private void StartFrame()
+        {
+            if(frameTimer.Enabled || txq.Count == 0)
+            {
+                return;
+            }
+            var bits = 1 + 5 + ((lcrh >> 5) & 3) + ((lcrh & 8) != 0 ? 2 : 1) + ((lcrh & 2) != 0 ? 1 : 0);
+            frameTimer.Value = 0;
+            frameTimer.Limit = (ulong)Math.Max(1, Math.Round(bits * 1e9 / Math.Max(1u, BaudRate)));
+            frameTimer.Enabled = true;
+        }
+
+        private void OnFrame()
+        {
+            frameTimer.Enabled = false;
+            if(txq.Count > 0)
+            {
+                var c = txq.Dequeue();
+                if((ctl & (1u << 7)) != 0 && (ctl & 0x201) == 0x201)
+                {
+                    Receive(c);
+                }
+                else if((ctl & (1u << 7)) == 0)
+                {
+                    TransmitCharacter(c);
+                }
+            }
+            StartFrame();
+            Update();
+        }
+
+        private int TxLevel => FifoEnabled ? new[] { 14, 12, 8, 4, 2, 2, 2, 2 }[ifls & 7] : 1;
         private int RxLevel => FifoEnabled ? new[] { 2, 4, 8, 12, 14, 14, 14, 14 }[(ifls >> 3) & 7] : 1;
 
         private void ArmTimeout()
@@ -641,8 +720,8 @@ namespace Antmicro.Renode.Peripherals.Concerto
             var baud = Math.Max(1u, BaudRate);
             timeout.Enabled = false;
             timeout.Frequency = 1000000;
+            timeout.Value = 0;
             timeout.Limit = Math.Max(1UL, (ulong)(32 * 1000000.0 / baud));
-            timeout.Value = timeout.Limit;
             timeout.Enabled = true;
         }
 
@@ -652,13 +731,19 @@ namespace Antmicro.Renode.Peripherals.Concerto
             {
                 ris |= 1u << 4;
             }
+            if(txq.Count > 0 && txq.Count <= TxLevel)
+            {
+                ris |= 1u << 5;     // TX FIFO at or below its level
+            }
             IRQ.Set((ris & im) != 0);
             DmaRx.Set((dmactl & 1) != 0 && Count > 0);
-            DmaTx.Set((dmactl & 2) != 0 && (ctl & 0x101) == 0x101);
+            DmaTx.Set((dmactl & 2) != 0 && (ctl & 0x101) == 0x101 && txq.Count < Depth);
         }
 
         private readonly Concerto_Clocks clocks;
         private readonly LimitTimer timeout;
+        private readonly LimitTimer frameTimer;
+        private readonly Queue<byte> txq = new Queue<byte>();
         private uint ibrd, fbrd, lcrh, ctl, ifls, im, ris, dmactl, rsr, ilpr, lctl, lss, ltim;
     }
 
@@ -1136,7 +1221,8 @@ namespace Antmicro.Renode.Peripherals.Concerto
     /// M3 watchdog (SPRUH22 chapter 3): WDTLOAD, WDTVALUE (counts down at the M3 clock, or OSCCLK for
     /// WDT1 with <c>oscillatorClocked</c>), WDTCTL (INTEN starts it and cannot be cleared, RESEN; WRC
     /// always 1), WDTICR (any write clears the interrupt and reloads), RIS/MIS, WDTTEST.STALL, WDTLOCK
-    /// (0x1ACCE551 unlocks; reads 1 when locked). The first time-out raises IRQ; the second with the
+    /// (0x1ACCE551 unlocks; reads 1 when locked; WDTICR stays writable so a locked watchdog can be fed).
+    /// The first time-out raises IRQ; the second with the
     /// interrupt still pending resets the machine when RESEN is set.
     /// </summary>
     [AllowedTranslations(AllowedTranslation.ByteToDoubleWord | AllowedTranslation.WordToDoubleWord)]
@@ -1199,7 +1285,9 @@ namespace Antmicro.Renode.Peripherals.Concerto
                 locked = value != 0x1ACCE551;
                 return;
             }
-            if(locked)
+            // the lock protects the configuration (SPRUH22 3.1.2); the interrupt clear (feeding) still works,
+            // as TI's watchdog example relies on
+            if(locked && offset != 0x00C)
             {
                 return;
             }

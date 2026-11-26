@@ -204,13 +204,19 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// CPU timer (0x0C00 + 8n): 32-bit down counter TIM reloaded from PRD, prescaler
     /// TPR/TPRH (TDDR + 1 SYSCLKOUT cycles per count). TCR: TSS stop (bit 4), TRB reload (5),
     /// FREE/SOFT (11, 10), TIE (14), TIF (15, write 1 to clear). At zero TIF is set and IRQ
-    /// pulses when TIE. Reset: TIM = PRD = 0xFFFFFFFF, running.
+    /// pulses when TIE. Reset: TIM = PRD = <c>resetValue</c> (0xFFFFFFFF on the F2806x; 0 on the F28M35x,
+    /// SPRUH22 table 1-17), running. TINT pulses at every zero whatever TIE (DMA trigger TINTn).
+    /// Periods shorter than 256 timer clocks raise one event per whole multiple of the period (at least
+    /// 256 clocks), so interrupts and DMA triggers come at most that often; TIM reads stay exact. Without
+    /// TIE such a short-period timer raises no events at all and TIF reads set while it runs.
     /// </summary>
     public class C2000_CpuTimer : C2000_Peripheral
     {
-        public C2000_CpuTimer(IMachine machine) : base(machine, 8)
+        public C2000_CpuTimer(IMachine machine, uint resetValue = 0xFFFFFFFF) : base(machine, 8)
         {
+            this.resetValue = resetValue;
             IRQ = new GPIO();
+            TINT = new GPIO();
             timer = new LimitTimer(machine.ClockSource, 1, this, "timer", limit: 0x100000000UL, direction: Direction.Ascending,
                 workMode: WorkMode.Periodic, eventEnabled: true);
             timer.LimitReached += OnZero;
@@ -219,9 +225,12 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         public GPIO IRQ { get; }
 
+        /// <summary>Pulses at every zero (DMA trigger), whatever TCR.TIE.</summary>
+        public GPIO TINT { get; }
+
         public override void Reset()
         {
-            prd = 0xFFFFFFFF;
+            prd = resetValue;
             tcr = 0x0001;
             tddr = 0;
             psc = 0;
@@ -242,7 +251,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             case 1: return (ushort)(Tim >> 16);
             case 2: return (ushort)prd;
             case 3: return (ushort)(prd >> 16);
-            case 4: return tcr;
+            case 4: return (ushort)(tcr | (!timer.EventEnabled && !Bit(tcr, 4) ? 0x8000 : 0));
             case 6: return (ushort)((psc & 0xFF) << 8 | (tddr & 0xFF));
             case 7: return (ushort)((psc & 0xFF00) | (tddr >> 8));
             default: return 0;
@@ -283,13 +292,30 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             get
             {
                 SyncTime(machine);
-                return (uint)(timer.Limit - 1 - Math.Min(timer.Limit - 1, timer.Value));
+                if(firstLong)
+                {
+                    return (uint)(timer.Limit - 1 - Math.Min(timer.Limit - 1, timer.Value));
+                }
+                var period = (ulong)prd + 1;
+                return (uint)(period - 1 - timer.Value % period);
             }
         }
 
         private void SetTim(uint value)
         {
-            timer.Value = timer.Limit - 1 - Math.Min(timer.Limit - 1, value);
+            var period = (ulong)prd + 1;
+            if(value >= period)
+            {
+                // a count above PRD (e.g. TIM written before PRD): one long first period
+                timer.Enabled = false;
+                timer.Limit = (ulong)value + 1;
+                timer.Value = 0;
+                firstLong = true;
+                timer.EventEnabled = true;
+                timer.Enabled = !Bit(tcr, 4);
+                return;
+            }
+            timer.Value = timer.Limit - period + (period - 1 - value);
         }
 
         private void Apply(bool reload)
@@ -297,7 +323,22 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             var running = timer.Enabled;
             timer.Enabled = false;
             timer.Frequency = Math.Max(1, SysClk / (tddr + 1UL));
-            timer.Limit = (ulong)prd + 1;
+            // periods below MinEventCycles are coalesced into one event per whole multiple (per-cycle
+            // events at 150 MHz would stall the emulation; F28M35x timers reset with PRD = 0)
+            var period = (ulong)prd + 1;
+            var events = Bit(tcr, 14) || period >= MinEventCycles || firstLong;
+            // without events the clock entry only has to keep the phase: a long whole multiple of the period
+            var minimum = events ? MinEventCycles : QuietCycles;
+            var limit = period >= minimum ? period : period * ((minimum + period - 1) / period);
+            if(!reload && timer.Value >= limit)
+            {
+                timer.Value %= limit;      // keep the phase within the new (shorter) limit
+            }
+            timer.Limit = limit;
+            // a short period without TIE needs no events (TIF reads set, see Read): avoids a needless event
+            // stream from the F28M35x reset state (PRD = 0, running)
+            timer.EventEnabled = events;
+            firstLong = false;
             if(reload)
             {
                 timer.Value = 0;
@@ -308,7 +349,13 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         private void OnZero()
         {
+            if(firstLong)
+            {
+                // the long first period (TIM written above PRD) is over: count PRD periods from here
+                Apply(true);
+            }
             tcr |= 0x8000;
+            TINT.Blink();
             if(Bit(tcr, 14))
             {
                 IRQ.Blink();
@@ -317,6 +364,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         private uint prd;
         private ushort tcr, tddr, psc;
+        private readonly uint resetValue;
+        private bool firstLong;
+        private const ulong MinEventCycles = 256;
+        private const ulong QuietCycles = 1UL << 24;
         private readonly LimitTimer timer;
     }
 

@@ -97,6 +97,9 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             WriteWord(offset + 2, (ushort)(value >> 16));
         }
 
+        /// <summary>Device used when none is attached (an on-chip loopback, e.g. the F28M35x SERPLOOP).</summary>
+        public ISPIPeripheral LoopbackPeer { get; set; }
+
         /// <summary>Slave mode: the master clocks <paramref name="data"/> in; returns the outgoing character.</summary>
         public ushort SlaveTransfer(ushort data)
         {
@@ -214,6 +217,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 if(Bit(value, 6))
                 {
                     fftx &= 0xFF7F;
+                    txOn = false;       // TXFFINT sets again (a new interrupt) while TXFFST <= TXFFIL
                 }
                 if(!Bit(value, 13))
                 {
@@ -226,6 +230,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 if(Bit(value, 6))
                 {
                     ffrx &= 0xFF7F;
+                    rxOn = false;       // RXFFINT sets again while RXFFST >= RXFFIL
                 }
                 if(Bit(value, 14))
                 {
@@ -281,7 +286,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             }
             else
             {
-                var device = RegisteredPeripheral;
+                var device = RegisteredPeripheral ?? LoopbackPeer;
                 if(bits <= 8)
                 {
                     inBits = device?.Transmit((byte)outBits) ?? 0xFF;

@@ -19,7 +19,8 @@ namespace Antmicro.Renode.Peripherals.Concerto
     /// it (the M3 GPIOCSEL bit). A pin muxed to GPIO (00) follows GPxDAT when GPxDIR is set; muxed to a
     /// peripheral output it follows that signal (datasheet C28 GPIO mux table).
     ///
-    /// Connections: inputs 128+s are peripheral output signals s (<see cref="Signals"/>), outputs 128+s are
+    /// Connections: inputs 128+s are peripheral output signals s (<see cref="Signals"/>), inputs 256+s the output
+    /// enable of bidirectional signal s (eCAP APWMEN), outputs 128+s are
     /// peripheral input signals forwarded from the selected pin (mux, or GPTRIPnSEL for TZ1-3, the eCAP
     /// inputs and XINT1-3); inputs 0-63 of AIO pins (64 + n) carry external AIO levels.
     /// Input qualification is not modelled (inputs are synchronous). Control registers need EALLOW.
@@ -35,7 +36,9 @@ namespace Antmicro.Renode.Peripherals.Concerto
             "SPISIMOA", "SPISOMIA", "SPICLKA", "SPISTEA", "SCIRXDA", "SCITXDA", "SDAA", "SCLA",
             "MDXA", "MDRA", "MCLKXA", "MFSXA", "MCLKRA", "MFSRA", "EPWMSYNCO", "ADCSOCAO", "ADCSOCBO", "XCLKOUT",
             "COMP1OUT", "COMP2OUT", "COMP3OUT", "COMP4OUT", "COMP5OUT", "COMP6OUT",
-            "TZ1", "TZ2", "TZ3", "ECAP1IN", "ECAP2IN", "ECAP3IN", "ECAP4IN", "ECAP5IN", "ECAP6IN"
+            "TZ1", "TZ2", "TZ3", "ECAP1IN", "ECAP2IN", "ECAP3IN", "ECAP4IN", "ECAP5IN", "ECAP6IN",
+            // GPTRIP4-12SEL pin levels as ePWM digital-compare trip inputs TRIPIN4-12
+            "TRIPIN4", "TRIPIN5", "TRIPIN6", "TRIPIN7", "TRIPIN8", "TRIPIN9", "TRIPIN10", "TRIPIN11", "TRIPIN12"
         };
 
         // peripheral functions 1-3 of GPIO0-63 (C28 GPIO mux, SPRUH22 table 4-x)
@@ -115,6 +118,11 @@ namespace Antmicro.Renode.Peripherals.Concerto
 
         public void OnGPIO(int number, bool value)
         {
+            if(number >= 256 && number < 256 + Signals.Length)
+            {
+                SetSignalDirection(Signals[number - 256], value);   // output enable of a bidirectional signal
+                return;
+            }
             if(number >= 128 && number < 128 + Signals.Length)
             {
                 signal[number - 128] = value;
@@ -151,7 +159,9 @@ namespace Antmicro.Renode.Peripherals.Concerto
             {
                 var port = (word - 0x40) >> 3;
                 var r = (word - 0x40) & 7;
-                return Half(Levels(port), r & 1);
+                // GPxSET/CLEAR/TOGGLE read 0 (SPRUH22 4.2), so the compiler's read-modify-write bit-field
+                // stores (OR @GPxCLEAR, #bit) only act on the written bit
+                return r < 2 ? Half(Levels(port), r & 1) : (ushort)0;
             }
             if(word >= 0x60 && word < 0x68)
             {
@@ -462,6 +472,10 @@ namespace Antmicro.Renode.Peripherals.Concerto
                 if(name != null && signalIndex.TryGetValue(name, out var s))
                 {
                     Connections[128 + s].Set(level);
+                }
+                if(i >= 3 && signalIndex.TryGetValue("TRIPIN" + (i + 1), out var t))
+                {
+                    Connections[128 + t].Set(level);
                 }
             }
         }

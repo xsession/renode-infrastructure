@@ -3,6 +3,7 @@
 // This file is licensed under the MIT License.
 //
 using System;
+using System.Linq;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 
@@ -34,12 +35,26 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// cleared) and SOCA/SOCB (pulses to the ADC). Outputs: A, B (pins), INT, TZINT, SOCA, SOCB,
     /// SYNCO. Chopper (PCCTL) and HRPWM fine edges change <see cref="DutyCycleA"/>/<see cref="DutyCycleB"/>
     /// accounting only (no chopped pin edges). <see cref="SimulateEdges"/> = false keeps only the
-    /// events that are needed (interrupts, SOC, sync), for speed.
+    /// events that are needed (interrupts, SOC, sync), for speed; <c>minEdgePeriod</c> > 0 does that
+    /// automatically for periods shorter than that many TBCLKs (MHz PWM, where per-edge events would stall).
+    /// <c>size</c> 0x80 (F28M35x) adds the 0x40-0x7F registers: the mirrors TBPHSM, TBPRDM2, CMPAM2, CMPBM, ETCLRM,
+    /// TZCLRM, AQCTLAM/BM, AQSFRCM, AQCSFRCM act on their base registers; the rest is stored.
+    /// <c>tripInputSelect</c> (F28M35x): DCTRIPSEL code n selects TRIPIN(n + 1), TRIPIN1-3 being TZ1-3 and TRIPIN4-12
+    /// the GPIO inputs 20-28 (GPTRIP4-12SEL pin levels) instead of the F2806x TZ1-3/COMP1-3 coding.
+    /// MEP calibration (used by TI's SFO V7 library, undocumented registers): HRPWR (word 0x21) bit 2 starts a
+    /// calibration count over HRCAL (word 0x22) cycles into words 0x24/0x25, done at once (bit 4, busy, reads 0).
+    /// SFO V7 runs it at HRCAL = 80 and 200 and computes 240 / (65535 (1/c200 - 1/c80)); the count is
+    /// 65535 x <c>mepStepsPerCycle</c> / (2 HRCAL), so SFO() finds <c>mepStepsPerCycle</c> (44: 150 ps steps at
+    /// 150 MHz) as MEP_ScaleFactor.
     /// </summary>
     public class C2000_EPWM : C2000_Peripheral, IGPIOReceiver
     {
-        public C2000_EPWM(IMachine machine) : base(machine, 0x40)
+        public C2000_EPWM(IMachine machine, int mepStepsPerCycle = 44, int minEdgePeriod = 0, int size = 0x40,
+            bool tripInputSelect = false) : base(machine, size)
         {
+            this.tripInputSelect = tripInputSelect;
+            MinEdgePeriod = minEdgePeriod;
+            this.mepStepsPerCycle = mepStepsPerCycle;
             A = new GPIO();
             B = new GPIO();
             INT = new GPIO();
@@ -62,6 +77,9 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         public GPIO SYNCO { get; }
 
         public bool SimulateEdges { get; set; } = true;
+
+        /// <summary>Pin edges are not simulated for periods shorter than this many TBCLKs (0: always simulated).</summary>
+        public int MinEdgePeriod { get; set; }
 
         /// <summary>PWM frequency (Hz) from the time base.</summary>
         public double Frequency
@@ -101,6 +119,8 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             etsel = etps = etflg = 0;
             pcctl = 0;
             hrcnfg = hrpwr = hrpctl = 0;
+            hrcal = 0;
+            hrcalCount = 0;
             hrmstep = 60;
             dctripsel = dcactl = dcbctl = dcfctl = dccapctl = dcfoffset = dcfwindow = 0;
             dccap = 0;
@@ -143,6 +163,12 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 DigitalCompare();
                 return;
             }
+            if(number >= 20 && number <= 28)
+            {
+                tripIn[number - 16] = value;       // TRIPIN4-12 (F28M35x GPTRIPnSEL pins)
+                DigitalCompare();
+                return;
+            }
             if(number >= 8 && number <= 10)
             {
                 cmpIn[number - 8] = value;
@@ -158,6 +184,11 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         protected override ushort Read(int word)
         {
+            if(word >= 0x40)
+            {
+                var m = Mirror(word);
+                return m >= 0 ? Read(m) : extra[word - 0x40];
+            }
             switch(word)
             {
             case 0x00: return tbctl;
@@ -189,6 +220,9 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             case 0x1E: return pcctl;
             case 0x20: return hrcnfg;
             case 0x21: return hrpwr;
+            case 0x22: return hrcal;
+            case 0x24: return (ushort)hrcalCount;
+            case 0x25: return (ushort)(hrcalCount >> 16);
             case 0x26: return hrmstep;
             case 0x28: return hrpctl;
             case 0x2A: return prdhr;
@@ -209,6 +243,19 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         protected override void Write(int word, ushort value)
         {
+            if(word >= 0x40)
+            {
+                var m = Mirror(word);
+                if(m >= 0)
+                {
+                    Write(m, value);
+                }
+                else if(Eallow || word < 0x48 || word > 0x4F)
+                {
+                    extra[word - 0x40] = value;     // TBCTL2, CMPCTL2, CMPC/D, DCxyTRIPSEL, ETxxPS...: stored only
+                }
+                return;
+            }
             var eallowOnly = word >= 0x12 && word <= 0x18 && word != 0x17 && word != 0x18 || (word >= 0x30 && word <= 0x38)
                              || word == 0x20 || word == 0x21 || word == 0x28;
             if(eallowOnly && !Eallow)
@@ -358,7 +405,20 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 break;
             case 0x1E: pcctl = (ushort)(value & 0x07FF); break;
             case 0x20: hrcnfg = value; break;
-            case 0x21: hrpwr = value; break;
+            case 0x21:
+                // MEP calibration as the SFO V7 library uses it (undocumented): bit 2 starts a count over HRCAL
+                // (word 0x22) cycles into words 0x24/0x25, inversely proportional to HRCAL (see the class
+                // summary); bit 4 is busy, and the count completes at once, so it reads 0
+                if(Bit(value, 2) && !Bit(hrpwr, 2))
+                {
+                    hrcalCount = hrcal == 0 ? 0xFFFFu
+                        : (uint)Math.Min(0xFFFF, Math.Round(65535.0 * mepStepsPerCycle / (2.0 * hrcal)));
+                }
+                hrpwr = (ushort)(value & ~0x10);
+                break;
+            case 0x22: hrcal = value; break;
+            case 0x24: hrcalCount = (hrcalCount & 0xFFFF0000) | value; break;
+            case 0x25: hrcalCount = (hrcalCount & 0xFFFF) | ((uint)value << 16); break;
             case 0x28: hrpctl = value; break;
             case 0x30: dctripsel = value; DigitalCompare(); break;
             case 0x31: dcactl = (ushort)(value & 0x030F); break;
@@ -506,8 +566,11 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             return Math.Max(1, best);
         }
 
+        // pin edges are simulated unless switched off or the period is below minEdgePeriod TBCLKs
+        private bool EdgesOn => SimulateEdges && (MinEdgePeriod <= 0 || prd + 1 >= MinEdgePeriod);
+
         private bool NeedsEvents =>
-            SimulateEdges || Bit(etsel, 3) || Bit(etsel, 11) || Bit(etsel, 15) || ((tbctl >> 4) & 3) == 1 || ((tbctl >> 4) & 3) == 2;
+            EdgesOn || Bit(etsel, 3) || Bit(etsel, 11) || Bit(etsel, 15) || ((tbctl >> 4) & 3) == 1 || ((tbctl >> 4) & 3) == 2;
 
         private void Reschedule()
         {
@@ -797,12 +860,12 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             var pin = ch == 0 ? A : B;
             var now = machine.LocalTimeSource.ElapsedVirtualTime.TotalSeconds;
             Accumulate(ch, now);
-            if(delayTicks > 0 && SimulateEdges)
+            if(delayTicks > 0 && EdgesOn)
             {
                 var seconds = delayTicks / Math.Max(1.0, TbClk) * (Bit(dbctl, 15) ? 0.5 : 1.0);
                 machine.ScheduleAction(TimeInterval.FromSeconds(seconds), _ => { if(outLevel[ch] == level) { pin.Set(level); } });
             }
-            else if(SimulateEdges)
+            else if(EdgesOn)
             {
                 pin.Set(level);
             }
@@ -885,12 +948,45 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             TZINT.Blink();
         }
 
+        // F28M35x (0x80-word block, offsets from F28M35x_Epwm.h): mirror registers at 0x60-0x76 act on the base ones
+        private static int Mirror(int word)
+        {
+            switch(word)
+            {
+            case 0x60: return 0x02;     // TBPHSM: TBPHSHR, TBPHS
+            case 0x61: return 0x03;
+            case 0x62: return 0x06;     // TBPRDM2: TBPRDHR, TBPRD
+            case 0x63: return 0x05;
+            case 0x64: return 0x08;     // CMPAM2: CMPAHR, CMPA
+            case 0x65: return 0x09;
+            case 0x67: return 0x0A;     // CMPBM: CMPBHR (0x66, stored), CMPB
+            case 0x70: return 0x1C;     // ETCLRM
+            case 0x71: return 0x17;     // TZCLRM
+            case 0x73: return 0x0B;     // AQCTLAM
+            case 0x74: return 0x0C;     // AQCTLBM
+            case 0x75: return 0x0D;     // AQSFRCM
+            case 0x76: return 0x0E;     // AQCSFRCM
+            default: return -1;
+            }
+        }
+
+        private readonly ushort[] extra = new ushort[0x40];
+        private readonly bool[] tripIn = Enumerable.Repeat(true, 16).ToArray();
+        private readonly bool tripInputSelect;
+
         private bool DcInput(int sel)
         {
-            // 0-2 TZ1-3 (active low -> high when tripped), 8-10 COMP1-3 OUT
+            // 0-2 TZ1-3: the TZn pin level (TI's conditions read "DCAH low" for a pulled-low TZ1, e.g. the
+            // epwm_dcevent_trip examples); 8-10 COMP1-3 OUT
+            if(tripInputSelect)
+            {
+                // F28M35x DCTRIPSEL: code n = TRIPIN(n + 1); TRIPIN1-3 = TZ1-3, TRIPIN4-12 = GPTRIP4-12SEL pins
+                var n = sel + 1;
+                return n <= 3 ? tzIn[n - 1] : n <= 12 && tripIn[n];
+            }
             if(sel <= 2)
             {
-                return !tzIn[sel];
+                return tzIn[sel];
             }
             if(sel >= 8 && sel <= 10)
             {
@@ -956,6 +1052,9 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         private ushort tbctl, tbsts, tbphs, tbphsHr, ctr, prd, prdShadow, prdhr, cmpctl, cmpa, cmpaShadow, cmpahr, cmpb, cmpbShadow;
         private ushort aqsfrc, aqcsfrc, dbctl, dbred, dbfed, tzsel, tzdcsel, tzctl, tzeint, tzflg, etsel, etps, etflg, pcctl;
+        private ushort hrcal;
+        private uint hrcalCount;
+        private readonly int mepStepsPerCycle;
         private ushort hrcnfg, hrpwr, hrmstep, hrpctl, dctripsel, dcactl, dcbctl, dcfctl, dccapctl, dcfoffset, dcfwindow, dccap;
         private readonly ushort[] aqctl = new ushort[2];
         private bool prdPending, shadowAFull, shadowBFull, tzIntPending;

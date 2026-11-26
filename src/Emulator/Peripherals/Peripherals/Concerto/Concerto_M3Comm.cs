@@ -13,6 +13,8 @@ using Antmicro.Renode.Peripherals.Bus;
 using Antmicro.Renode.Peripherals.CPU;
 using Antmicro.Renode.Peripherals.I2C;
 using Antmicro.Renode.Peripherals.SPI;
+using Antmicro.Renode.Peripherals.Timers;
+using Antmicro.Renode.Time;
 
 namespace Antmicro.Renode.Peripherals.Concerto
 {
@@ -32,16 +34,18 @@ namespace Antmicro.Renode.Peripherals.Concerto
     /// arbitration; a basic transfer stops when the request drops). At the end the channel is disabled
     /// (ENA cleared, XFERMODE stop) and the peripheral is told through output 4 c + e (a pulse:
     /// connect it to the peripheral's DMA-done input); software-requested channels pulse
-    /// <see cref="SoftwareIRQ"/>. Bus errors set ERRCLR and <see cref="ErrorIRQ"/>. Transfers are
-    /// instantaneous.
+    /// <see cref="SoftwareIRQ"/>. Bus errors set ERRCLR and <see cref="ErrorIRQ"/>. Data moves at once; the
+    /// completion pulse of a software-requested transfer comes 2 M3 cycles per item later (its bus time), so
+    /// code that restarts the transfer from its interrupt leaves the CPU time in between, as on silicon.
     /// </summary>
     [AllowedTranslations(AllowedTranslation.ByteToDoubleWord | AllowedTranslation.WordToDoubleWord)]
     public class Concerto_UDMA : IDoubleWordPeripheral, IKnownSize, IGPIOReceiver, INumberedGPIOOutput
     {
-        public Concerto_UDMA(IMachine machine, ICPU cpu = null)
+        public Concerto_UDMA(IMachine machine, ICPU cpu = null, Concerto_Clocks clocks = null)
         {
             this.machine = machine;
             this.cpu = cpu;
+            this.clocks = clocks;
             SoftwareIRQ = new GPIO();
             ErrorIRQ = new GPIO();
             var d = new Dictionary<int, IGPIO>();
@@ -69,6 +73,7 @@ namespace Antmicro.Renode.Peripherals.Concerto
                 chmap[i] = 0;
             }
             Array.Clear(requests, 0, requests.Length);
+            Array.Clear(swItems, 0, swItems.Length);
             ErrorIRQ.Set(false);
         }
 
@@ -244,6 +249,10 @@ namespace Antmicro.Renode.Peripherals.Concerto
                     {
                         return any;
                     }
+                    if(software)
+                    {
+                        swItems[c]++;
+                    }
                     remaining--;
                     moved++;
                     any = true;
@@ -298,8 +307,10 @@ namespace Antmicro.Renode.Peripherals.Concerto
             var dstSize = 1 << (int)((ctl >> 28) & 3);
             var srcInc = (ctl >> 26) & 3;
             var dstInc = (ctl >> 30) & 3;
-            var src = srcInc == 3 ? srcEnd : srcEnd - (remaining - 1) * (uint)(1 << (int)srcInc);
-            var dst = dstInc == 3 ? dstEnd : dstEnd - (remaining - 1) * (uint)(1 << (int)dstInc);
+            // the end pointers may name the last byte (TI's driverlib: start + bytes - 1); the bus drops
+            // the address bits below the item size
+            var src = (srcInc == 3 ? srcEnd : srcEnd - (remaining - 1) * (uint)(1 << (int)srcInc)) & ~(uint)(srcSize - 1);
+            var dst = (dstInc == 3 ? dstEnd : dstEnd - (remaining - 1) * (uint)(1 << (int)dstInc)) & ~(uint)(dstSize - 1);
             var bus = machine.SystemBus;
             if(bus.WhatIsAt(src, cpu) == null || bus.WhatIsAt(dst, cpu) == null)
             {
@@ -328,7 +339,9 @@ namespace Antmicro.Renode.Peripherals.Concerto
         {
             if(software)
             {
-                SoftwareIRQ.Blink();
+                var ns = swItems[c] * 2 * 1e9 / Math.Max(1UL, clocks?.M3Clk ?? 75000000UL);
+                swItems[c] = 0;
+                machine.ScheduleAction(TimeInterval.FromNanoseconds((ulong)Math.Max(1, Math.Round(ns))), _ => SoftwareIRQ.Blink());
                 return;
             }
             Connections[4 * c + (int)Math.Min(3u, Map(c))].Blink();
@@ -341,6 +354,8 @@ namespace Antmicro.Renode.Peripherals.Concerto
         private readonly ICPU cpu;
         private readonly uint[] chmap = new uint[4];
         private readonly bool[] requests = new bool[128], busy = new bool[32], again = new bool[32];
+        private readonly uint[] swItems = new uint[32];
+        private readonly Concerto_Clocks clocks;
         private bool masten, err;
         private uint ctlbase, useburst, reqmask, ena, alt, prio;
     }
@@ -352,9 +367,15 @@ namespace Antmicro.Renode.Peripherals.Concerto
     /// each word written to DR is exchanged at once with the attached <see cref="ISPIPeripheral"/> (or
     /// looped back); the received word enters the 8-entry RX FIFO (overrun sets ROR). The SSInFss line is
     /// not modelled (the device sees one transfer per word; FinishTransmission when SSE is cleared).
+    /// Slave (MS): the module is itself an <see cref="ISPIPeripheral"/>; words written to DR wait in an
+    /// 8-entry TX FIFO and go out as the master clocks (bytes low first for frames over 8 bits), received
+    /// words enter the RX FIFO. <c>ExternalLoopback</c> is a TX-to-RX jumper. <c>WireSlave</c> connects another
+    /// SSI as this master's device (board jumpers);
+    /// a master wired so keeps its words in an 8-entry TX FIFO and sends one per frame time (DSS + 1 bits at
+    /// M3 clock / (CPSDVSR (1 + SCR))), so the slave's interrupts keep up as on silicon.
     /// GPIO inputs 0/1 are the uDMA done signals (RX/TX), which pulse IRQ.
     /// </summary>
-    public class Concerto_SSI : SimpleContainer<ISPIPeripheral>, IDoubleWordPeripheral, IBytePeripheral, IWordPeripheral, IKnownSize, IGPIOReceiver
+    public class Concerto_SSI : SimpleContainer<ISPIPeripheral>, IDoubleWordPeripheral, IBytePeripheral, IWordPeripheral, IKnownSize, IGPIOReceiver, ISPIPeripheral
     {
         // 8/16-bit accesses: aligned ones are zero-extended 32-bit accesses (data registers take them
         // as they are), unaligned ones read the register and pick the bytes
@@ -363,8 +384,12 @@ namespace Antmicro.Renode.Peripherals.Concerto
         public void WriteByte(long offset, byte value) => WriteDoubleWord(offset & ~3L, (uint)value << (int)(8 * (offset & 3)));
         public void WriteWord(long offset, ushort value) => WriteDoubleWord(offset & ~3L, (uint)value << (int)(8 * (offset & 2)));
 
-        public Concerto_SSI(IMachine machine) : base(machine)
+        public Concerto_SSI(IMachine machine, Concerto_Clocks clocks = null) : base(machine)
         {
+            this.clocks = clocks;
+            frameTimer = new LimitTimer(machine.ClockSource, 75000000, this, "frame", limit: 1, direction: Direction.Ascending,
+                workMode: WorkMode.OneShot, eventEnabled: true);
+            frameTimer.LimitReached += OnFrame;
             IRQ = new GPIO();
             DmaRx = new GPIO();
             DmaTx = new GPIO();
@@ -380,6 +405,129 @@ namespace Antmicro.Renode.Peripherals.Concerto
         {
             cr0 = cr1 = cpsr = im = ris = dmactl = 0;
             rx.Clear();
+            tx.Clear();
+            slaveByte = 0;
+            frameTimer.Enabled = false;
+            Update();
+        }
+
+        /// <summary>The TX pin is wired to this SSI's own RX pin (board jumper): received = sent, as with LBE.</summary>
+        public bool ExternalLoopback { get; set; }
+
+        /// <summary>Word-level device of this master (an on-chip loopback: SERPLOOP SSI3 to SPI-A).</summary>
+        public Func<uint, uint> WordPeer { get; set; }
+
+        /// <summary>This SSI as a slave seen byte by byte, high byte first (as the C28 SPI master sends).</summary>
+        public ISPIPeripheral SlaveHighByteFirst => slaveAdapter ?? (slaveAdapter = new SlaveAdapter(this));
+
+        /// <summary>Slave: one whole frame clocked in; returns the frame sent back.</summary>
+        public uint SlaveWord(uint data)
+        {
+            if((cr1 & 6) != 6)
+            {
+                return 0xFFFF;
+            }
+            var bits = (int)(cr0 & 0xF) + 1;
+            var outWord = tx.Count > 0 ? tx.Dequeue() : 0u;
+            Receive(data & (uint)((1 << bits) - 1));
+            return outWord;
+        }
+
+        private sealed class SlaveAdapter : ISPIPeripheral
+        {
+            public SlaveAdapter(Concerto_SSI ssi)
+            {
+                this.ssi = ssi;
+            }
+
+            public byte Transmit(byte data)
+            {
+                if((ssi.cr0 & 0xF) < 8)
+                {
+                    return (byte)ssi.SlaveWord(data);
+                }
+                if(!second)
+                {
+                    second = true;
+                    high = data;
+                    return (byte)((ssi.tx.Count > 0 ? ssi.tx.Peek() : 0u) >> 8);
+                }
+                second = false;
+                return (byte)ssi.SlaveWord((uint)high << 8 | data);
+            }
+
+            public void FinishTransmission()
+            {
+                second = false;
+            }
+
+            public void Reset()
+            {
+                second = false;
+            }
+
+            private readonly Concerto_SSI ssi;
+            private bool second;
+            private byte high;
+        }
+
+        private SlaveAdapter slaveAdapter;
+
+        /// <summary>Make <paramref name="slave"/> the device of this SSI (wired CLK/FSS/TX/RX pins).</summary>
+        public void WireSlave(Concerto_SSI slave)
+        {
+            wired = slave;
+        }
+
+        // ---- ISPIPeripheral: this SSI as a slave ----
+        public byte Transmit(byte data)
+        {
+            if((cr1 & 6) != 6)
+            {
+                return 0xFF;    // not an enabled slave
+            }
+            var bits = (int)(cr0 & 0xF) + 1;
+            var outWord = tx.Count > 0 ? tx.Peek() : 0u;
+            var mask = (uint)((1 << bits) - 1);
+            if(bits <= 8)
+            {
+                if(tx.Count > 0)
+                {
+                    tx.Dequeue();
+                }
+                Receive(data & mask);
+                return (byte)outWord;
+            }
+            if(slaveByte == 0)
+            {
+                slaveLow = data;
+                slaveByte = 1;
+                return (byte)outWord;
+            }
+            slaveByte = 0;
+            if(tx.Count > 0)
+            {
+                tx.Dequeue();
+            }
+            Receive(((uint)data << 8 | slaveLow) & mask);
+            return (byte)(outWord >> 8);
+        }
+
+        public void FinishTransmission()
+        {
+            slaveByte = 0;
+        }
+
+        private void Receive(uint word)
+        {
+            if(rx.Count >= 8)
+            {
+                ris |= 1;   // overrun
+            }
+            else
+            {
+                rx.Enqueue(word);
+            }
             Update();
         }
 
@@ -404,7 +552,8 @@ namespace Antmicro.Renode.Peripherals.Concerto
                 return v;
             }
             case 0x00C:
-                return 0x1 | 0x2 | (rx.Count > 0 ? 0x4u : 0) | (rx.Count >= 8 ? 0x8u : 0);
+                return (tx.Count == 0 ? 0x1u : 0) | (tx.Count < 8 ? 0x2u : 0) | (rx.Count > 0 ? 0x4u : 0) | (rx.Count >= 8 ? 0x8u : 0)
+                    | (frameTimer.Enabled ? 0x10u : 0);
             case 0x010: return cpsr;
             case 0x014: return im;
             case 0x018: return ris;
@@ -451,21 +600,75 @@ namespace Antmicro.Renode.Peripherals.Concerto
 
         private void Exchange(uint value)
         {
+            var bits = (int)(cr0 & 0xF) + 1;
+            var mask = (uint)((1 << bits) - 1);
+            value &= mask;
+            if((cr1 & 4) != 0)
+            {
+                if(tx.Count < 8)
+                {
+                    tx.Enqueue(value);  // slave: waits for the master's clock
+                }
+                Update();
+                return;
+            }
             if((cr1 & 2) == 0)
             {
                 return;
             }
-            var bits = (int)(cr0 & 0xF) + 1;
-            var mask = (uint)((1 << bits) - 1);
-            value &= mask;
+            if(wired != null)
+            {
+                if(tx.Count < 8)
+                {
+                    tx.Enqueue(value);  // paced master: sent at the frame rate
+                }
+                StartFrame();
+                Update();
+                return;
+            }
+            Shift(value, mask, bits);
+        }
+
+        private void StartFrame()
+        {
+            if(frameTimer.Enabled || tx.Count == 0 || (cr1 & 2) == 0)
+            {
+                return;
+            }
+            var div = Math.Max(2u, cpsr) * (1 + ((cr0 >> 8) & 0xFF));
+            var bits = (cr0 & 0xF) + 1;
+            frameTimer.Frequency = Math.Max(1UL, clocks?.M3Clk ?? 75000000UL);
+            frameTimer.Value = 0;
+            frameTimer.Limit = bits * div;
+            frameTimer.Enabled = true;
+        }
+
+        private void OnFrame()
+        {
+            frameTimer.Enabled = false;
+            if(tx.Count > 0 && (cr1 & 2) != 0)
+            {
+                var bits = (int)(cr0 & 0xF) + 1;
+                Shift(tx.Dequeue(), (uint)((1 << bits) - 1), bits);
+            }
+            StartFrame();
+            Update();
+        }
+
+        private void Shift(uint value, uint mask, int bits)
+        {
             uint received;
-            if((cr1 & 1) != 0)
+            if((cr1 & 1) != 0 || ExternalLoopback)
             {
                 received = value;
             }
+            else if(WordPeer != null)
+            {
+                received = WordPeer(value);
+            }
             else
             {
-                var dev = ChildCollection.Values.FirstOrDefault();
+                var dev = (ISPIPeripheral)wired ?? ChildCollection.Values.FirstOrDefault();
                 received = dev == null ? mask : dev.Transmit((byte)value);
                 if(bits > 8 && dev != null)
                 {
@@ -485,18 +688,25 @@ namespace Antmicro.Renode.Peripherals.Concerto
 
         private void Update()
         {
-            // TX FIFO is always empty (words leave at once): TXRIS set; RX at least half full or any data
-            ris = (ris & 3) | 0x8 | (rx.Count >= 4 ? 0x4u : 0);
+            // unpaced master: the TX FIFO is always empty (words leave at once); otherwise TXRIS while half empty
+            var txLow = tx.Count <= 4;
+            ris = (ris & 3) | (txLow ? 0x8u : 0) | (rx.Count >= 4 ? 0x4u : 0);
             if(rx.Count > 0 && rx.Count < 4)
             {
                 ris |= 0x2;     // receive time-out stand-in: data waiting below the level
             }
             IRQ.Set((ris & im) != 0);
             DmaRx.Set((dmactl & 1) != 0 && rx.Count > 0);
-            DmaTx.Set((dmactl & 2) != 0 && (cr1 & 2) != 0);
+            DmaTx.Set((dmactl & 2) != 0 && (cr1 & 2) != 0 && tx.Count < 8);
         }
 
         private readonly Queue<uint> rx = new Queue<uint>();
+        private readonly Queue<uint> tx = new Queue<uint>();
+        private Concerto_SSI wired;
+        private readonly Concerto_Clocks clocks;
+        private readonly LimitTimer frameTimer;
+        private int slaveByte;
+        private byte slaveLow;
         private uint cr0, cr1, cpsr, im, ris, dmactl;
     }
 
@@ -808,6 +1018,55 @@ namespace Antmicro.Renode.Peripherals.Concerto
 
         private readonly IMachine machine;
         private readonly Concerto_UCRC crc;
+        private readonly ICPU cpu;
+        private readonly ulong target;
+    }
+
+    /// <summary>
+    /// Cortex-M3 bit-band alias (ARMv7-M B3.1.2): word n of the alias (offset 4 n) is bit n % 32 of the word at
+    /// <c>target</c> + 4 (n / 32), accessed as <c>cpu</c> (the Concerto memory is registered per CPU, so
+    /// Renode's context-free <c>BitBanding</c> cannot reach it). Reads return 0 or 1; writes set or clear
+    /// the bit with a read-modify-write of the whole word. 0x22000000 aliases the SRAM at 0x20000000,
+    /// 0x42000000 the peripherals at 0x40000000.
+    /// </summary>
+    public class Concerto_BitBand : IBytePeripheral, IWordPeripheral, IDoubleWordPeripheral, IKnownSize
+    {
+        public Concerto_BitBand(IMachine machine, ICPU cpu, long target, long size = 0x2000000)
+        {
+            this.machine = machine;
+            this.cpu = cpu;
+            this.target = (ulong)target;
+            Size = size;
+        }
+
+        public long Size { get; }
+
+        public void Reset()
+        {
+        }
+
+        public uint ReadDoubleWord(long offset)
+        {
+            return (machine.SystemBus.ReadDoubleWord(Word(offset), cpu) >> Bit(offset)) & 1;
+        }
+
+        public void WriteDoubleWord(long offset, uint value)
+        {
+            var a = Word(offset);
+            var v = machine.SystemBus.ReadDoubleWord(a, cpu);
+            v = (value & 1) != 0 ? v | (1u << Bit(offset)) : v & ~(1u << Bit(offset));
+            machine.SystemBus.WriteDoubleWord(a, v, cpu);
+        }
+
+        public ushort ReadWord(long offset) => (ushort)ReadDoubleWord(offset);
+        public void WriteWord(long offset, ushort value) => WriteDoubleWord(offset, value);
+        public byte ReadByte(long offset) => (byte)ReadDoubleWord(offset);
+        public void WriteByte(long offset, byte value) => WriteDoubleWord(offset, value);
+
+        private ulong Word(long offset) => target + (((ulong)offset >> 5) & ~3UL);
+        private static int Bit(long offset) => (int)((offset >> 2) & 31);
+
+        private readonly IMachine machine;
         private readonly ICPU cpu;
         private readonly ulong target;
     }

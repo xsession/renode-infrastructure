@@ -434,7 +434,8 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         protected override void Write(int word, ushort value)
         {
-            if(!Eallow)
+            // COMPCTL and DACCTL are EALLOW protected, DACVAL is not (SPRUH18 table 9-2, SPRUH22 table 10-36)
+            if(!Eallow && word != 0x6)
             {
                 return;
             }

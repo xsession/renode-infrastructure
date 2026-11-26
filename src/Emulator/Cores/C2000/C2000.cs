@@ -108,18 +108,23 @@ namespace Antmicro.Renode.Peripherals.CPU
         }
 
         /// <summary>
-        /// Load a TI C2000 ELF (.out, EABI): program headers carry word addresses; the segments
-        /// are written at 2 x address and the PC set to the entry point (when
-        /// <paramref name="setPc"/>). Only segments within word addresses
-        /// [<paramref name="minWord"/>, <paramref name="maxWord"/>] are loaded (e.g. the boot ROM
-        /// image also describes register DSECTs).
+        /// Load a TI C28x program (.out): ELF (EABI; program headers carry word addresses) or TI COFF
+        /// (initialized sections; DSECT, NOLOAD and COPY sections are skipped). Data is written at
+        /// 2 x word address and the PC set to the entry point (when <paramref name="setPc"/>). Only data
+        /// within word addresses [<paramref name="minWord"/>, <paramref name="maxWord"/>] is loaded (e.g.
+        /// the boot ROM image also describes register DSECTs).
         /// </summary>
         public void LoadTIProgram(ReadFilePath path, bool setPc = true, ulong minWord = 0, ulong maxWord = 0x3FFFFF)
         {
             var e = File.ReadAllBytes(path);
+            if(e.Length >= 22 && e[0] == 0xC2 && e[1] == 0x00)
+            {
+                LoadTICoff(e, setPc, minWord, maxWord);
+                return;
+            }
             if(e.Length < 52 || e[0] != 0x7F || e[1] != (byte)'E' || e[2] != (byte)'L' || e[3] != (byte)'F')
             {
-                throw new RecoverableException("not an ELF file: " + (string)path);
+                throw new RecoverableException("neither an ELF nor a TI COFF file: " + (string)path);
             }
             uint Le32(int o) => (uint)(e[o] | (e[o + 1] << 8) | (e[o + 2] << 16) | (e[o + 3] << 24));
             int Le16(int o) => e[o] | (e[o + 1] << 8);
@@ -146,6 +151,44 @@ namespace Antmicro.Renode.Peripherals.CPU
                 sysbus.WriteBytes(data, BusAddress(paddr), context: this);
             }
             if(setPc)
+            {
+                PC = (uint)BusAddress(entry);
+            }
+        }
+
+        // TI COFF version 2 (SPRAAO8; cl2000 --abi=coffabi, the default of older projects): a 22-byte file
+        // header, an optional header with the entry point, 48-byte section headers. C28x section sizes are
+        // in 16-bit words; each word is stored as two bytes.
+        private void LoadTICoff(byte[] e, bool setPc, ulong minWord, ulong maxWord)
+        {
+            uint Le32(int o) => (uint)(e[o] | (e[o + 1] << 8) | (e[o + 2] << 16) | (e[o + 3] << 24));
+            int Le16(int o) => e[o] | (e[o + 1] << 8);
+            var sections = Le16(2);
+            var optSize = Le16(16);
+            uint entry = optSize >= 28 ? Le32(22 + 16) : 0;
+            var sysbus = machine.SystemBus;
+            for(var i = 0; i < sections; i++)
+            {
+                var sh = 22 + optSize + 48 * i;
+                if(sh + 48 > e.Length)
+                {
+                    break;
+                }
+                var paddr = Le32(sh + 8);
+                var words = Le32(sh + 16);
+                var raw = (int)Le32(sh + 20);
+                var flags = Le32(sh + 40);
+                // DSECT, NOLOAD, COPY, BSS: no data to place
+                if(words == 0 || raw == 0 || (flags & 0x93) != 0 || paddr < minWord || paddr + words - 1 > maxWord)
+                {
+                    continue;
+                }
+                var length = (int)Math.Min(2 * words, (uint)(e.Length - raw));
+                var data = new byte[length];
+                Array.Copy(e, raw, data, 0, length);
+                sysbus.WriteBytes(data, BusAddress(paddr), context: this);
+            }
+            if(setPc && entry != 0)
             {
                 PC = (uint)BusAddress(entry);
             }

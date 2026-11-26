@@ -17,7 +17,8 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     ///
     /// Capture mode: input 0 edges (polarity CAPnPOL per event, event prescaler PRESCALE: every
     /// 2 x PRESCALE edges) load TSCTR into CAPn (CAPLDEN) for the modulo-4 event counter, set CEVTn,
-    /// reset the counter with CTRRSTn (delta mode); continuous wraps after STOP_WRAP, one-shot stops
+    /// reset the counter with CTRRSTn (delta mode: the reset replaces that cycle's increment, so a capture
+    /// after it reads the edge distance - 1, which TI's ecap_capture_pwm check relies on); continuous wraps after STOP_WRAP, one-shot stops
     /// until REARM. APWM mode (CAP_APWM): CAP1 period, CAP2 compare (shadows CAP3/CAP4 load at
     /// CTR = PRD), output APWM (pin) high from 0 to CMP (APWMPOL inverts); CTR = PRD and CTR = CMP
     /// events. Sync: input 1 (SYNCI) loads CTRPHS with SYNCI_EN; SWSYNC; SYNCO per SYNCO_SEL.
@@ -29,6 +30,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         {
             INT = new GPIO();
             APWM = new GPIO();
+            APWMEN = new GPIO();
             SYNCO = new GPIO();
             counter = new LimitTimer(machine.ClockSource, 1, this, "tsctr", limit: 0x100000000UL, direction: Direction.Ascending,
                 workMode: WorkMode.OneShot, eventEnabled: true);
@@ -38,6 +40,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         public GPIO INT { get; }
         public GPIO APWM { get; }
+        /// <summary>Set in APWM mode: the eCAP pin is an output (a bidirectional pin mux drives it).</summary>
+        public GPIO APWMEN { get; }
+
+        private bool deltaReset;
         public GPIO SYNCO { get; }
 
         public override void Reset()
@@ -55,6 +61,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             intPending = false;
             counter.Enabled = false;
             APWM.Unset();
+            APWMEN.Unset();
         }
 
         public void OnGPIO(int number, bool value)
@@ -99,6 +106,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 }
             }
             var ts = Tsctr;
+            if(deltaReset && ts > 0)
+            {
+                ts--;           // the counter reset of the previous event took that cycle's increment
+            }
             if(Bit(ctl1, 8))
             {
                 cap[mod4] = ts;
@@ -107,6 +118,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             if(Bit(ctl1, 2 * mod4 + 1))
             {
                 Load(0);    // delta mode
+                deltaReset = true;
             }
             var wrap = (ctl2 >> 1) & 3;
             if(mod4 == wrap)
@@ -177,6 +189,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 var wasRunning = Bit(ctl2, 4);
                 var keep = Tsctr;
                 ctl2 = (ushort)(value & 0x06F7);
+                APWMEN.Set(Bit(ctl2, 9));
                 if(wasRunning != Bit(ctl2, 4))
                 {
                     Load(keep);
@@ -227,6 +240,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         private void Load(uint value)
         {
+            deltaReset = false;
             counter.Enabled = false;
             baseCtr = value;
             counter.Value = 0;
@@ -647,20 +661,22 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 Count(dir);
                 break;
             }
+            // direction-count, up and down count: QCLK is QEPA; XCR = 0 counts both of its edges (2x), XCR = 1
+            // the rising edge only (1x)
             case 1:
-                if(isA && level)
+                if(isA && (level || !Bit(decctl, 11)))
                 {
                     Count(qb ? 1 : -1);     // direction-count: QEPA clock, QEPB direction
                 }
                 break;
             case 2:
-                if(isA && level)
+                if(isA && (level || !Bit(decctl, 11)))
                 {
                     Count(1);
                 }
                 break;
             case 3:
-                if(isA && level)
+                if(isA && (level || !Bit(decctl, 11)))
                 {
                     Count(-1);
                 }

@@ -149,17 +149,20 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 if(Bit(value, 6))
                 {
                     fftx &= 0xFF7F;     // TXFFINTCLR
+                    txIntOn = false;    // the flag sets again (a new interrupt) while TXFFST <= TXFFIL
                 }
                 if(!Bit(value, 13))
                 {
                     txfifo.Clear();     // TXFIFOXRESET low resets the FIFO pointer
                 }
                 fftx = (ushort)((fftx & 0x0080) | (value & 0xE03F));
+                Evaluate();
                 break;
             case 0xB:
                 if(Bit(value, 6))
                 {
                     ffrx &= 0xFF7F;     // RXFFINTCLR
+                    rxIntOn = false;    // sets again while RXFFST >= RXFFIL
                 }
                 if(Bit(value, 14))
                 {
@@ -170,6 +173,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                     rxfifo.Clear();
                 }
                 ffrx = (ushort)((ffrx & 0x8080) | (value & 0x203F));
+                Evaluate();
                 break;
             case 0xC:
                 if(Bit(value, 14))

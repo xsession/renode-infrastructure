@@ -193,11 +193,13 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             case 0x37: return (ushort)(aioMux >> 16);
             case 0x3A: return (ushort)aioDir;
             case 0x3B: return (ushort)(aioDir >> 16);
-            case 0x40: case 0x42: case 0x44: case 0x46: return (ushort)PortLevels(0);
-            case 0x41: case 0x43: case 0x45: case 0x47: return (ushort)(PortLevels(0) >> 16);
-            case 0x48: case 0x4A: case 0x4C: case 0x4E: return (ushort)PortLevels(1);
-            case 0x49: case 0x4B: case 0x4D: case 0x4F: return (ushort)(PortLevels(1) >> 16);
-            case 0x58: case 0x5A: case 0x5C: case 0x5E: return AioLevels();
+            // GPxDAT reads the pins; GPxSET/CLEAR/TOGGLE always read back 0 (SPRUH18 table 1-87 and on), so the
+            // compiler's read-modify-write bit-field stores only act on the written bit
+            case 0x40: return (ushort)PortLevels(0);
+            case 0x41: return (ushort)(PortLevels(0) >> 16);
+            case 0x48: return (ushort)PortLevels(1);
+            case 0x49: return (ushort)(PortLevels(1) >> 16);
+            case 0x58: return AioLevels();
             case 0x60: case 0x61: case 0x62: return xintSel[word - 0x60];
             case 0x68: return (ushort)lpmSel;
             case 0x69: return (ushort)(lpmSel >> 16);

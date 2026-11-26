@@ -19,8 +19,8 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// edge latches PERINTFLG of every channel selecting it (OVRFLG when already latched).
     /// A latched trigger on a running channel with PERINTE runs the state machine of SPRUH18
     /// figure 11-5: at the start of a transfer the shadow pointers become active and the counts
-    /// are loaded (channel interrupt when CHINTMODE = 0); each burst moves BURST_SIZE + 1 words
-    /// (16 or 32 bit, DATASIZE) with the burst steps, then adds the transfer steps and handles
+    /// are loaded (channel interrupt when CHINTMODE = 0); each burst moves BURST_SIZE + 1 16-bit words
+    /// (as 16-bit or, with DATASIZE, (BURST_SIZE + 1) / 2 32-bit transfers) with the burst steps, then adds the transfer steps and handles
     /// the wrap counters; ONESHOT runs all bursts on one trigger. At the end TRANSFERSTS clears,
     /// RUNSTS too unless CONTINUOUS, and the interrupt fires when CHINTMODE = 1.
     /// Transfers complete instantly on the trigger (no bus cycles or arbitration) and may access
@@ -340,11 +340,15 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 {
                     bus.WriteWord(2UL * dst, bus.ReadWord(2UL * src, Cpu), Cpu);
                 }
-                if(c.BurstCount == 0)
+                // BURST_SIZE counts 16-bit words even for 32-bit transfers (SPRUH22 11.6):
+                // a 32-bit transfer uses up two of them
+                var used = wide ? 2 : 1;
+                if(c.BurstCount < used)
                 {
+                    c.BurstCount = 0;
                     break;
                 }
-                c.BurstCount--;
+                c.BurstCount -= (ushort)used;
                 c.Pointers[3] = (uint)(c.Pointers[3] + c.SrcBurstStep) & 0x3FFFFF;
                 c.Pointers[7] = (uint)(c.Pointers[7] + c.DstBurstStep) & 0x3FFFFF;
             }
