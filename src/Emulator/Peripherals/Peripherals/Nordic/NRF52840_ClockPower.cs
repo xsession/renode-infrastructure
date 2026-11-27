@@ -188,7 +188,8 @@ namespace Antmicro.Renode.Peripherals.Nordic
             }
         }
 
-        /// <summary>USB VBUS present: raises USBDETECTED, then USBPWRRDY; clearing it raises USBREMOVED.</summary>
+        /// <summary>USB VBUS present: raises USBDETECTED (and USBPWRRDY if the USB regulator is already on); clearing it
+        /// raises USBREMOVED.</summary>
         public bool VbusPresent
         {
             get => vbus;
@@ -199,16 +200,35 @@ namespace Antmicro.Renode.Peripherals.Nordic
                     return;
                 }
                 vbus = value;
-                usbReady = value;
+                usbReady = value && usbRegulator;
                 if(value)
                 {
                     Raise(0x11C);
-                    Raise(0x124);
+                    if(usbReady)
+                    {
+                        Raise(0x124);
+                    }
                 }
                 else
                 {
                     Raise(0x120);
                 }
+            }
+        }
+
+        /// <summary>The USB regulator runs while USBD is enabled: with VBUS present its output becomes ready
+        /// (USBREGSTATUS.OUTPUTRDY, USBPWRRDY). Called by the USBD model.</summary>
+        public void SetUsbRegulator(bool on)
+        {
+            usbRegulator = on;
+            if(on && vbus && !usbReady)
+            {
+                usbReady = true;
+                Raise(0x124);
+            }
+            else if(!on)
+            {
+                usbReady = false;
             }
         }
 
@@ -304,6 +324,7 @@ namespace Antmicro.Renode.Peripherals.Nordic
         private bool clockIrq;
         private bool vbus;
         private bool usbReady;
+        private bool usbRegulator;
         private double supply = 3.0;
 
         private readonly uint[] ramPower = new uint[9];
