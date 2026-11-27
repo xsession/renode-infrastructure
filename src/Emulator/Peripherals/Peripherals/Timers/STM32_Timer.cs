@@ -62,6 +62,14 @@ namespace Antmicro.Renode.Peripherals.Timers
                 Limit = autoReloadValue;
                 this.Log(LogLevel.Noisy, "IRQ pending");
                 updateInterruptFlag = true;
+                if(masterModeSelection.Value == MasterModeUpdate)
+                {
+                    Trgo.Blink();
+                }
+                if(updateDmaRequestEnable.Value)
+                {
+                    UpdateDmaRequest.Blink();
+                }
 
                 for(var i = 0; i < NumberOfCCChannels; ++i)
                 {
@@ -136,6 +144,11 @@ namespace Antmicro.Renode.Peripherals.Timers
                         break;
                     }
 
+                    if(channel.DmaEnable)
+                    {
+                        captureCompareDmaRequests[j].Blink();
+                    }
+
                     if(channel.InterruptEnable)
                     {
                         channel.InterruptFlag = true;
@@ -150,6 +163,10 @@ namespace Antmicro.Renode.Peripherals.Timers
                 {(long)Registers.Control1, new DoubleWordRegister(this)
                     .WithFlag(0, writeCallback: (_, val) =>
                     {
+                        if(val && !enableRequested && masterModeSelection.Value == MasterModeEnable)
+                        {
+                            Trgo.Blink();
+                        }
                         enableRequested = val;
                         if(IsTriggerMode || IsEncoderMode)
                         {
@@ -178,7 +195,7 @@ namespace Antmicro.Renode.Peripherals.Timers
                     .WithReservedBits(1, 1)
                     .WithTaggedFlag("Capture/compare control update selection (CCUS)", 2)
                     .WithTaggedFlag("Capture/compare DMA selection (CCDS)", 3)
-                    .WithTag("Master mode selection (MMS)", 4, 2)
+                    .WithValueField(4, 3, out masterModeSelection, name: "Master mode selection (MMS)")
                     .WithFlag(7, out timerInput1Selection, name: "TI1 selection (TI1S)")
                     .WithTaggedFlag("Output Idle state 1 (OC1 output) (OIS1)", 8)
                     .WithTaggedFlag("Output Idle state 1 (OC1N output) (OIS1N)", 9)
@@ -228,11 +245,11 @@ namespace Antmicro.Renode.Peripherals.Timers
                     .WithReservedBits(5, 1)
                     .WithFlag(6, out triggerInterruptEnable,  name: "Trigger interrupt enable (TIE)")
                     .WithReservedBits(7, 1)
-                    .WithTag("Update DMA request enable (UDE)", 8, 1)
-                    .WithTag("Capture/Compare 1 DMA request enable (CC1DE)", 9, 1)
-                    .WithTag("Capture/Compare 2 DMA request enable (CC2DE)", 10, 1)
-                    .WithTag("Capture/Compare 3 DMA request enable (CC3DE)", 11, 1)
-                    .WithTag("Capture/Compare 4 DMA request enable (CC4DE)", 12, 1)
+                    .WithFlag(8, out updateDmaRequestEnable, name: "Update DMA request enable (UDE)")
+                    .WithFlag(9, writeCallback: (_, val) => channels[0].DmaEnable = val, valueProviderCallback: _ => channels[0].DmaEnable, name: "Capture/Compare 1 DMA request enable (CC1DE)")
+                    .WithFlag(10, writeCallback: (_, val) => channels[1].DmaEnable = val, valueProviderCallback: _ => channels[1].DmaEnable, name: "Capture/Compare 2 DMA request enable (CC2DE)")
+                    .WithFlag(11, writeCallback: (_, val) => channels[2].DmaEnable = val, valueProviderCallback: _ => channels[2].DmaEnable, name: "Capture/Compare 3 DMA request enable (CC3DE)")
+                    .WithFlag(12, writeCallback: (_, val) => channels[3].DmaEnable = val, valueProviderCallback: _ => channels[3].DmaEnable, name: "Capture/Compare 4 DMA request enable (CC4DE)")
                     .WithReservedBits(13, 1)
                     .WithTag("Trigger DMA request enable (TDE)", 14, 1)
                     .WithReservedBits(15, 17)
@@ -286,6 +303,14 @@ namespace Antmicro.Renode.Peripherals.Timers
                         }
 
                         repetitionsLeft = (uint)repetitionCounter.Value;
+                        if(val && (masterModeSelection.Value == MasterModeReset || masterModeSelection.Value == MasterModeUpdate))
+                        {
+                            Trgo.Blink();
+                        }
+                        if(val && updateDmaRequestEnable.Value)
+                        {
+                            UpdateDmaRequest.Blink();
+                        }
 
                         if(!updateRequestSource.Value && updateInterruptEnable.Value)
                         {
@@ -450,7 +475,11 @@ namespace Antmicro.Renode.Peripherals.Timers
                 else
                 {
                     register
-                        .WithEnumField(bitOffset + 2, 2, out channel.Prescaler,
+                        // the CCMR has one register variant per channel-direction pair: keep the value in the channel
+                        // so that every variant shares it
+                        .WithEnumField<DoubleWordRegister, InputPrescaler>(bitOffset + 2, 2,
+                            writeCallback: (_, val) => channel.InputPrescalerValue = val,
+                            valueProviderCallback: _ => channel.InputPrescalerValue,
                             name: $"Input capture {idx + 1} prescaler (IC{idx + 1}PSC)")
                         .WithValueField(bitOffset + 4, 4,
                             name: $"Input capture {idx + 1} filter (IC{idx + 1}F)");
@@ -547,11 +576,30 @@ namespace Antmicro.Renode.Peripherals.Timers
 
         public uint ReadDoubleWord(long offset)
         {
+            switch((Registers)offset)
+            {
+            case Registers.DmaControl:
+                return dmaControl;
+            case Registers.DmaAddressForFullTransfer:
+                return registers.Read(NextBurstOffset());
+            }
             return registers.Read(offset);
         }
 
         public void WriteDoubleWord(long offset, uint value)
         {
+            switch((Registers)offset)
+            {
+            case Registers.DmaControl:
+                // DBA (base register of the burst, in words from CR1) and DBL (transfers - 1)
+                dmaControl = value & 0x1F1F;
+                burstIndex = 0;
+                return;
+            case Registers.DmaAddressForFullTransfer:
+                // DMA burst: each access goes to the next register of the DBA..DBA+DBL block
+                registers.Write(NextBurstOffset(), value);
+                return;
+            }
             registers.Write(offset, value);
         }
 
@@ -559,6 +607,8 @@ namespace Antmicro.Renode.Peripherals.Timers
         {
             base.Reset();
             registers.Reset();
+            dmaControl = 0;
+            burstIndex = 0;
             autoReloadValue = initialLimit;
             enableRequested = false;
             Limit = initialLimit;
@@ -577,6 +627,22 @@ namespace Antmicro.Renode.Peripherals.Timers
         public GPIO BreakInterrupt { get; } = new GPIO();
 
         public GPIO UpdateInterrupt { get; } = new GPIO();
+
+        /// <summary>DMA request on the update event while DIER.UDE is set (wire it to the DMA channel, e.g.
+        /// <c>UpdateDmaRequest -> dma1@2</c>); the DMA burst registers DCR/DMAR are supported.</summary>
+        public GPIO UpdateDmaRequest { get; } = new GPIO();
+
+        /// <summary>DMA requests of the capture/compare channels (CCxDE): pulse on each compare match or capture.</summary>
+        public GPIO CaptureCompare1DmaRequest => captureCompareDmaRequests[0];
+        public GPIO CaptureCompare2DmaRequest => captureCompareDmaRequests[1];
+        public GPIO CaptureCompare3DmaRequest => captureCompareDmaRequests[2];
+        public GPIO CaptureCompare4DmaRequest => captureCompareDmaRequests[3];
+
+        private readonly GPIO[] captureCompareDmaRequests = { new GPIO(), new GPIO(), new GPIO(), new GPIO() };
+
+        /// <summary>Trigger output to other peripherals (DAC, ADC, timers): pulses on the update event when
+        /// CR2.MMS = 010 (update), on UG when MMS = 000 (reset) and when the counter is enabled with MMS = 001.</summary>
+        public GPIO Trgo { get; } = new GPIO();
 
         public GPIO TriggerInterrupt { get; } = new GPIO();
 
@@ -785,6 +851,19 @@ namespace Antmicro.Renode.Peripherals.Timers
         private readonly uint initialLimit;
         private readonly int timerCounterLengthInBits;
         private readonly IFlagRegisterField updateDisable;
+        private readonly IValueRegisterField masterModeSelection;
+        private readonly IFlagRegisterField updateDmaRequestEnable;
+        private uint dmaControl;
+        private int burstIndex;
+
+        private long NextBurstOffset()
+        {
+            var length = (int)((dmaControl >> 8) & 0x1F) + 1;
+            var offset = ((dmaControl & 0x1F) + burstIndex) * 4;
+            burstIndex = (burstIndex + 1) % length;
+            return offset;
+        }
+        private const ulong MasterModeReset = 0, MasterModeEnable = 1, MasterModeUpdate = 2;
         private readonly IFlagRegisterField updateRequestSource;
         private readonly IFlagRegisterField updateInterruptEnable;
         private readonly IFlagRegisterField autoReloadPreloadEnable;
@@ -822,6 +901,8 @@ namespace Antmicro.Renode.Peripherals.Timers
                 InterruptEnable = false;
                 OutputEnable = false;
                 EdgeCounter = 0;
+                InputPrescalerValue = InputPrescaler.One;
+                DmaEnable = false;
                 Mode = CaptureCompareSelection.Output;
                 Signal = false;
                 Connection.Unset();
@@ -868,7 +949,8 @@ namespace Antmicro.Renode.Peripherals.Timers
             public bool IsCrossInput => Mode == CaptureCompareSelection.InputTiCross;
 
             public IEnumRegisterField<OutputCompareMode> CompareMode;
-            public IEnumRegisterField<InputPrescaler> Prescaler;
+            public InputPrescaler InputPrescalerValue;
+            public bool DmaEnable;
             public IFlagRegisterField OvercaptureFlag;
             public IFlagRegisterField ComplementaryPolarity;
 
@@ -890,7 +972,7 @@ namespace Antmicro.Renode.Peripherals.Timers
 
             private void HandleCapture()
             {
-                var divider = InputPrescalerDivider(Prescaler.Value);
+                var divider = InputPrescalerDivider(InputPrescalerValue);
                 EdgeCounter++;
                 if(EdgeCounter < divider)
                 {
@@ -903,6 +985,10 @@ namespace Antmicro.Renode.Peripherals.Timers
                     cpu.SyncTime();
                 }
                 CapturedValue = (uint)parent.Value;
+                if(DmaEnable)
+                {
+                    parent.captureCompareDmaRequests[Index].Blink();
+                }
 
                 if(InterruptFlag)
                 {

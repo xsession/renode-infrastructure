@@ -139,6 +139,7 @@ namespace Antmicro.Renode.Peripherals.Analog
             enabled = false;
             externalTrigger = false;
             sequenceInProgress = false;
+            discontinuousPaused = false;
             sequenceCounter = 0;
             samplingThread.Stop();
         }
@@ -224,6 +225,14 @@ namespace Antmicro.Renode.Peripherals.Analog
 
         private void StartSampling()
         {
+            if(sequenceInProgress && discontinuousPaused)
+            {
+                // discontinuous mode: this trigger converts the next rank of the sequence
+                discontinuousPaused = false;
+                startFlag.Value = true;
+                SampleNextChannel();
+                return;
+            }
             if(sequenceInProgress)
             {
                 if(waitFlag.Value)
@@ -300,12 +309,19 @@ namespace Antmicro.Renode.Peripherals.Analog
 
         private void SampleNextChannel()
         {
-            // Exit when peripheral is not enabled
-            if(!enabled)
+            // Exit when peripheral is not enabled (with auto-off, the ADC powers up for each conversion by itself)
+            if(!enabled && !(autoOff?.Value ?? false))
             {
                 currentChannel = 0;
                 sequenceCounter = 0;
                 sequenceInProgress = false;
+                return;
+            }
+
+            if(sequenceInProgress && discontinuousPaused)
+            {
+                // waiting for the next trigger (DISCEN)
+                UpdateInterrupts();
                 return;
             }
 
@@ -341,6 +357,12 @@ namespace Antmicro.Renode.Peripherals.Analog
                     SendDmaRequest();
                 }
                 SwitchToNextActiveChannel();
+                if(sequenceInProgress && (discontinuousMode?.Value ?? false))
+                {
+                    // DISCEN (F0/L0/G0: one rank per trigger): stop until the next start or external trigger
+                    discontinuousPaused = true;
+                    startFlag.Value = false;
+                }
             }
 
             if(!sequenceInProgress && awaitingConversion)
@@ -573,7 +595,7 @@ namespace Antmicro.Renode.Peripherals.Analog
                         }
                     }, name: "CONT")
                 .WithFlag(14, out waitFlag, name: "WAIT")
-                .WithTaggedFlag("DISCEN", 16)
+                .WithFlag(16, out discontinuousMode, name: "DISCEN")
                 .WithTag("DISCNUM", 17, 3)
                 .WithFlag(22, out analogWatchdogSingleChannel, name: "AWDSGL")
                 .WithFlag(23, out analogWatchdogEnable, name: "AWDEN")
@@ -599,7 +621,7 @@ namespace Antmicro.Renode.Peripherals.Analog
             if(!hasPowerRegister)
             {
                 configurationRegister1
-                    .WithTaggedFlag("AUTOFF", 15);
+                    .WithFlag(15, out autoOff, name: "AUTOFF");
             }
             else
             {
@@ -703,6 +725,7 @@ namespace Antmicro.Renode.Peripherals.Analog
                             {
                                 samplingThread.Stop();
                                 sequenceInProgress = false;
+                                discontinuousPaused = false;
                             }
                         }, name: "ADSTP")
                     .WithFlag(28, out adcRegulatorEnable, name: "ADVREGEN")
@@ -1127,6 +1150,9 @@ namespace Antmicro.Renode.Peripherals.Analog
         private int sequenceCounter;
         private bool enabled;
         private bool externalTrigger;
+        private IFlagRegisterField autoOff;
+        private IFlagRegisterField discontinuousMode;
+        private bool discontinuousPaused;
         private bool sequenceInProgress;
         private bool awaitingConversion;
         private IFlagRegisterField startInjectionFlag;

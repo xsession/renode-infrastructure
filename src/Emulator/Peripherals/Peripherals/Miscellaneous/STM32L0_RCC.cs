@@ -19,8 +19,12 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
     {
         public STM32L0_RCC(IMachine machine, IPeripheral rtc = null, ITimer lptimer = null, IHasDivisibleFrequency systick = null,
             ulong apbFrequency = DefaultApbFrequency, ulong lsiFrequency = DefaultLsiFrequency, ulong lseFrequency = DefaultLseFrequency,
-            ulong hseFrequency = DefaultHseFrequency) : base(machine)
+            ulong hseFrequency = DefaultHseFrequency, ITimer[] apb1Timers = null, ITimer[] apb2Timers = null) : base(machine)
         {
+            // timers clocked from APB1 (TIM2/3/6/7) and APB2 (TIM21/22): they follow SYSCLK, HPRE and PPREx
+            // (twice PCLKx when the APB prescaler is not 1)
+            this.apb1Timers = apb1Timers ?? new ITimer[0];
+            this.apb2Timers = apb2Timers ?? new ITimer[0];
             if(systick == null)
             {
                 this.Log(LogLevel.Warning, "Systick not passed in the RCC constructor. Changes to the system clock will be ignored");
@@ -70,6 +74,50 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         {
             UpdateSystemClock();
             UpdateLpTimerClock();
+            UpdateTimerClocks();
+        }
+
+        private ulong SystemClockFrequency
+        {
+            get
+            {
+                switch(systemClockSwitch.Value)
+                {
+                case SystemClockSourceSelection.Msi:
+                    return MsiFrequency;
+                case SystemClockSourceSelection.Hsi16:
+                    return Hsi16Frequency;
+                case SystemClockSourceSelection.Hse:
+                    return hseFrequency;
+                default:
+                    return PllFrequency;
+                }
+            }
+        }
+
+        private void UpdateTimerClocks()
+        {
+            if(apb1Timers.Length == 0 && apb2Timers.Length == 0)
+            {
+                return;
+            }
+            var hpre = ahbPrescaler == null ? 0 : ahbPrescaler.Value;
+            var hclk = SystemClockFrequency >> ((hpre & 0b1000) == 0 ? 0 : (int)(hpre & 0b111) + 1);
+            void Apply(ITimer[] timers, ulong ppre)
+            {
+                var div = (ppre & 0b100) == 0 ? 1UL : 1UL << ((int)(ppre & 0b11) + 1);
+                var frequency = div == 1 ? hclk : 2 * hclk / div;
+                foreach(var timer in timers)
+                {
+                    if(timer.Frequency != frequency)
+                    {
+                        timer.Frequency = frequency;
+                        this.Log(LogLevel.Debug, "{0} clock changed to {1} Hz", timer, frequency);
+                    }
+                }
+            }
+            Apply(apb1Timers, apb1Prescaler == null ? 0 : apb1Prescaler.Value);
+            Apply(apb2Timers, apb2Prescaler == null ? 0 : apb2Prescaler.Value);
         }
 
         private void UpdateSystemClock()
@@ -209,7 +257,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             Registers.ClockConfigurationCfgr.Define(this)
                 .WithEnumField<DoubleWordRegister, SystemClockSourceSelection>(0, 2, out systemClockSwitch, name: "SW")
                 .WithValueField(2, 2, FieldMode.Read, name: "SWS", valueProviderCallback: _ => (ulong)systemClockSwitch.Value)
-                .WithValueField(4, 4, name: "HPRE",
+                .WithValueField(4, 4, out ahbPrescaler, name: "HPRE",
                     writeCallback: (previous, value) =>
                     {
                         if(systick == null || previous == value)
@@ -235,8 +283,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                             systick.Frequency / systick.Divider
                         );
                     })
-                .WithValueField(8, 3, name: "PPRE1")
-                .WithValueField(11, 3, name: "PPRE2")
+                .WithValueField(8, 3, out apb1Prescaler, name: "PPRE1")
+                .WithValueField(11, 3, out apb2Prescaler, name: "PPRE2")
                 .WithReservedBits(14, 1)
                 .WithFlag(15, name: "STOPWUCK")
                 .WithEnumField<DoubleWordRegister, PllSourceSelection>(16, 1, out pllSource, name: "PLLSRC",
@@ -665,6 +713,11 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private IFlagRegisterField hsi16diven;
         private IEnumRegisterField<PllSourceSelection> pllSource;
         private IEnumRegisterField<SystemClockSourceSelection> systemClockSwitch;
+        private IValueRegisterField ahbPrescaler;
+        private IValueRegisterField apb1Prescaler;
+        private IValueRegisterField apb2Prescaler;
+        private readonly ITimer[] apb1Timers;
+        private readonly ITimer[] apb2Timers;
         private IEnumRegisterField<LpTimerClockSourceSelection> lpTimer1Selection;
         private IFlagRegisterField pllOn;
 

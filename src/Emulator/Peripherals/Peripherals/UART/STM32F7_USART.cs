@@ -23,6 +23,7 @@ namespace Antmicro.Renode.Peripherals.UART
         {
             IRQ = new GPIO();
             ReceiveDmaRequest = new GPIO();
+            TransmitDmaRequest = new GPIO();
             RegistersCollection = new DoubleWordRegisterCollection(this);
             this.frequency = frequency;
             this.lowPowerMode = lowPowerMode;
@@ -38,6 +39,7 @@ namespace Antmicro.Renode.Peripherals.UART
             IRQ.Unset();
             receiverTimeoutCancellationTokenSrc?.Cancel();
             ReceiveDmaRequest.Unset();
+            TransmitDmaRequest.Unset();
         }
 
         public override void WriteChar(byte value)
@@ -116,6 +118,9 @@ namespace Antmicro.Renode.Peripherals.UART
         public GPIO IRQ { get; }
 
         public GPIO ReceiveDmaRequest { get; }
+
+        /// <summary>Transmit DMA request (CR3.DMAT): pulses whenever TDR is empty, one character time apart.</summary>
+        public GPIO TransmitDmaRequest { get; }
 
         public long Size => 0x400;
 
@@ -236,7 +241,13 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithFlag(0, out errorInterruptEnable, name: "EIE")
                 .WithTaggedFlag("HDSEL", 3)
                 .WithFlag(6, out receiveDmaEnabled, name: "DMAR")
-                .WithFlag(7, name: "DMAT")
+                .WithFlag(7, out transmitDmaEnabled, writeCallback: (_, val) =>
+                {
+                    if(val && transmitDataRegisterEmpty.Value)
+                    {
+                        TransmitDmaRequest.Blink();
+                    }
+                }, name: "DMAT")
                 .WithTaggedFlag("RTSE", 8)
                 .WithTaggedFlag("CTSE", 9)
                 .WithTaggedFlag("CTSIE", 10)
@@ -455,6 +466,10 @@ namespace Antmicro.Renode.Peripherals.UART
                     transmitDataRegisterEmpty.Value = true;
                     transferComplete.Value = true;
                     UpdateInterrupt();
+                    if(transmitDmaEnabled.Value)
+                    {
+                        TransmitDmaRequest.Blink();
+                    }
                 });
             }
             else
@@ -653,6 +668,7 @@ namespace Antmicro.Renode.Peripherals.UART
         private IFlagRegisterField transmitEnabled;
         private IFlagRegisterField receiveEnabled;
         private IFlagRegisterField receiveDmaEnabled;
+        private IFlagRegisterField transmitDmaEnabled;
         private IFlagRegisterField enabled;
         private IValueRegisterField baudRateDivisor;
         private IValueRegisterField stopBits;

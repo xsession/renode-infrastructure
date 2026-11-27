@@ -17,9 +17,12 @@ namespace Antmicro.Renode.Peripherals.DMA
 {
     public class STM32G0DMA : IDoubleWordPeripheral, IKnownSize, IGPIOReceiver, INumberedGPIOOutput, IDMA
     {
-        public STM32G0DMA(IMachine machine, int numberOfChannels)
+        // requestPacedMemoryToPeripheral: memory-to-peripheral channels move one data unit per peripheral request
+        // (wire the peripherals' DMA request outputs to the channel inputs) instead of the whole block at enable
+        public STM32G0DMA(IMachine machine, int numberOfChannels, bool requestPacedMemoryToPeripheral = false)
         {
             this.machine = machine;
+            RequestPacedMemoryToPeripheral = requestPacedMemoryToPeripheral;
             engine = new DmaEngine(machine.GetSystemBus(this));
             this.numberOfChannels = numberOfChannels;
             channels = new Channel[numberOfChannels];
@@ -87,14 +90,15 @@ namespace Antmicro.Renode.Peripherals.DMA
                 interruptFlagClear.Tag($"Transfer error flag clear for channel {j} (CTEIF{j})", j * 4 + 3, 1);
             }
 
+            // CSELR (STM32L0/L4 DMA request mapping): kept so that a request router can read it
             var channelSelection = new DoubleWordRegister(this)
-                .WithTag("DMA channel 1 selection (C1S)", 0, 4)
-                .WithTag("DMA channel 2 selection (C2S)", 4, 4)
-                .WithTag("DMA channel 3 selection (C3S)", 8, 4)
-                .WithTag("DMA channel 4 selection (C4S)", 12, 4)
-                .WithTag("DMA channel 5 selection (C5S)", 16, 4)
-                .WithTag("DMA channel 6 selection (C6S)", 20, 4)
-                .WithTag("DMA channel 7 selection (C7S)", 24, 4)
+                .WithValueField(0, 4, name: "DMA channel 1 selection (C1S)")
+                .WithValueField(4, 4, name: "DMA channel 2 selection (C2S)")
+                .WithValueField(8, 4, name: "DMA channel 3 selection (C3S)")
+                .WithValueField(12, 4, name: "DMA channel 4 selection (C4S)")
+                .WithValueField(16, 4, name: "DMA channel 5 selection (C5S)")
+                .WithValueField(20, 4, name: "DMA channel 6 selection (C6S)")
+                .WithValueField(24, 4, name: "DMA channel 7 selection (C7S)")
                 .WithReservedBits(28, 4);
 
             var registerMap = new Dictionary<long, DoubleWordRegister>
@@ -155,7 +159,13 @@ namespace Antmicro.Renode.Peripherals.DMA
 
             var channel = channels[number - 1];
 
-            channel.TransferRequested = value;
+            // A request is taken on its rising edge: a peripheral that pulses its request again while a transfer
+            // is in progress (e.g. a USART whose TDR empties at once) must not have it cancelled by the falling edge.
+            if(!value)
+            {
+                return;
+            }
+            channel.TransferRequested = true;
             if(channel.TransferInProgress)
             {
                 return;
@@ -185,6 +195,8 @@ namespace Antmicro.Renode.Peripherals.DMA
         public IReadOnlyDictionary<int, IGPIO> Connections { get; }
 
         public long Size => 0x100;
+
+        public bool RequestPacedMemoryToPeripheral { get; }
 
         public int NumberOfChannels => numberOfChannels;
 
@@ -232,12 +244,13 @@ namespace Antmicro.Renode.Peripherals.DMA
                             {
                                 return;
                             }
-                            if(memoryToMemory.Value || transferDirection.Value == TransferDirection.MemoryToPeripheral)
+                            if(memoryToMemory.Value
+                               || (transferDirection.Value == TransferDirection.MemoryToPeripheral && !parent.RequestPacedMemoryToPeripheral))
                             {
                                 DoTransfer();
                             }
                         },
-                        valueProviderCallback: _ => false, name: "Channel enable (EN)")
+                        name: "Channel enable (EN)")
                     .WithFlag(1, out transferCompleteInterruptEnable, name: "Transfer complete interrupt enable (TCIE)")
                     .WithFlag(2, out halfTransferInterruptEnable, name: "Half transfer interrupt enable (HTIE)")
                     .WithTag("Transfer error interrupt enable (TEIE)", 3, 1)
@@ -345,7 +358,8 @@ namespace Antmicro.Renode.Peripherals.DMA
                 // a peripheral.
                 if(transferDirection.Value == TransferDirection.PeripheralToMemory)
                 {
-                    var toCopy = (uint)dataCount.Value;
+                    // the whole block (memory to memory) is counted in data units of the peripheral size
+                    var toCopy = (uint)dataCount.Value * (uint)SizeToType(peripheralTransferType.Value);
                     // In peripheral-to-memory mode, only copy one data unit. Otherwise, do the whole block.
                     if(!memoryToMemory.Value)
                     {
@@ -367,12 +381,29 @@ namespace Antmicro.Renode.Peripherals.DMA
                 }
                 else // 1-bit field, so we handle both possible values
                 {
-                    IssueCopy(memoryAddress.Value, peripheralAddress.Value, (uint)dataCount.Value,
-                        memoryIncrementMode.Value, peripheralIncrementMode.Value, memoryTransferType.Value,
-                        peripheralTransferType.Value);
-                    dataCount.Value = 0;
-                    HalfTransfer = true;
-                    TransferComplete = true;
+                    if(memoryToMemory.Value || !parent.RequestPacedMemoryToPeripheral)
+                    {
+                        // the whole block at once, in bytes
+                        IssueCopy(memoryAddress.Value, peripheralAddress.Value,
+                            (uint)dataCount.Value * (uint)SizeToType(memoryTransferType.Value),
+                            memoryIncrementMode.Value, peripheralIncrementMode.Value, memoryTransferType.Value,
+                            peripheralTransferType.Value);
+                        dataCount.Value = 0;
+                    }
+                    else
+                    {
+                        // memory to peripheral: one data unit per request, as the peripheral paces the transfer
+                        var unit = Math.Max((uint)SizeToType(memoryTransferType.Value),
+                            (uint)SizeToType(peripheralTransferType.Value));
+                        var response = IssueCopy(currentMemoryAddress, currentPeripheralAddress, unit,
+                            memoryIncrementMode.Value, peripheralIncrementMode.Value, memoryTransferType.Value,
+                            peripheralTransferType.Value);
+                        currentMemoryAddress = response.ReadAddress.Value;
+                        currentPeripheralAddress = response.WriteAddress.Value;
+                        dataCount.Value -= 1;
+                    }
+                    HalfTransfer = dataCount.Value <= originalDataCount / 2;
+                    TransferComplete = dataCount.Value == 0;
                 }
 
                 // Loop around if circular mode is enabled
