@@ -99,6 +99,7 @@ namespace Antmicro.Renode.Peripherals.I2C
 
         public override void Reset()
         {
+            busState = 1;
             doubleWordRegistersCollection.Reset();
             wordRegistersCollection.Reset();
             byteRegistersCollection.Reset();
@@ -236,6 +237,7 @@ namespace Antmicro.Renode.Peripherals.I2C
                             break;
                         case 3:
                             state = State.Idle;
+                            busState = 1;
                             if(shouldFinishTransmission.Value && !smartMode.Value)
                             {
                                 activePeripheral?.FinishTransmission();
@@ -296,7 +298,10 @@ namespace Antmicro.Renode.Peripherals.I2C
                 .WithTaggedFlag("COLL / ARBLOST", 1)
                 .WithFlag(2, out acknowledgeMissing, name: "RXNACK")
                 .WithTaggedFlag("DIR", 3)
-                .WithTag("SR / BUSSTATE", 4, 2)
+                // BUSSTATE: 1 idle (also forced by writing 1), 2 owner (after the address phase, until STOP)
+                .WithValueField(4, 2, name: "SR / BUSSTATE",
+                    valueProviderCallback: _ => (ulong)busState,
+                    writeCallback: (_, value) => { if(value == 1) { busState = 1; } })
                 .WithTaggedFlag("LOWTOUT", 6)
                 .WithTaggedFlag("CLKHOLD", 7)
                 .WithTaggedFlag("MEXTTOUT", 8)
@@ -319,6 +324,7 @@ namespace Antmicro.Renode.Peripherals.I2C
                         TryFlush();
                         var reading = (value & 0x1) > 0;
                         var address = (int)(value >> 1);
+                        busState = 2;
                         StartTransaction(address, reading);
                     })
                 .WithReservedBits(11, 2)
@@ -384,6 +390,8 @@ namespace Antmicro.Renode.Peripherals.I2C
         }
 
         private State state;
+
+        private int busState = 1;
         private II2CPeripheral activePeripheral;
 
         private IFlagRegisterField enabled;
