@@ -60,6 +60,7 @@ namespace Antmicro.Renode.Peripherals.Nordic
             twisRxPrepared = twisTxPrepared = twisSuspended = false;
             targetActive = false;
             txBuffer.Clear();
+            rxQueue.Clear();
             base.Reset();
         }
 
@@ -578,6 +579,7 @@ namespace Antmicro.Renode.Peripherals.Nordic
                 }
                 break;
             case 0x0: // STARTRX
+                rxQueue.Clear();
                 if(twiState == TwiState.Transmitting && currentI2C != null && txBuffer.Count > 0)
                 {
                     currentI2C.Write(txBuffer.ToArray());
@@ -598,12 +600,20 @@ namespace Antmicro.Renode.Peripherals.Nordic
                     currentI2C.Write(txBuffer.ToArray());
                 }
                 txBuffer.Clear();
+                rxQueue.Clear();
                 currentI2C?.FinishTransmission();
                 currentI2C = null;
                 twiState = TwiState.Idle;
                 RaiseEvent(0x104);
                 break;
             case 0x1C: // SUSPEND
+                // the bytes sent so far are on the wire: hand them over now, as a driver may disable and re-enable the
+                // TWI before the repeated start (mbed does) and STARTRX would then find nothing buffered
+                if(twiState == TwiState.Transmitting && currentI2C != null && txBuffer.Count > 0)
+                {
+                    currentI2C.Write(txBuffer.ToArray());
+                    txBuffer.Clear();
+                }
                 twiSuspended = true;
                 RaiseEvent(0x148);
                 break;
@@ -626,8 +636,19 @@ namespace Antmicro.Renode.Peripherals.Nordic
                 {
                     return;
                 }
-                var data = currentI2C.Read(1);
-                legacyRx = data != null && data.Length > 0 ? data[0] : (byte)0xFF;
+                // a device may answer more than the one byte asked for (a whole measurement): keep the rest
+                if(rxQueue.Count == 0)
+                {
+                    var data = currentI2C.Read(1);
+                    if(data != null)
+                    {
+                        foreach(var b in data)
+                        {
+                            rxQueue.Enqueue(b);
+                        }
+                    }
+                }
+                legacyRx = rxQueue.Count > 0 ? rxQueue.Dequeue() : (byte)0xFF;
                 BytesTransferred++;
                 RaiseEvent(0x138); // BB
                 if(Short(0)) // BB_SUSPEND
@@ -831,6 +852,7 @@ namespace Antmicro.Renode.Peripherals.Nordic
         private uint semaphore;
 
         private readonly List<byte> txBuffer = new List<byte>();
+        private readonly Queue<byte> rxQueue = new Queue<byte>();
         private readonly NullRegistrationPointContainerHelper<ISPIPeripheral> spi;
         private readonly SimpleContainerHelper<II2CPeripheral> i2c;
 

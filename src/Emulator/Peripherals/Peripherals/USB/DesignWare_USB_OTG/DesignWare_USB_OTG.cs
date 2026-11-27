@@ -190,7 +190,11 @@ public partial class DesignWare_USB_OTG : BasicDoubleWordPeripheral, IUSBDevice,
             .WithReservedBits(29, 1)
             .WithFlag(30, out connectedInterruptFlag, mode: FieldMode.Read | FieldMode.WriteOneToClear, name: "Session request (SRQINT)")
             .WithTaggedFlag("Wake-up detected (WKUPINT)", 31)
-            .WithWriteCallback((_, __) => UpdateInterrupts());
+            .WithWriteCallback((_, __) =>
+            {
+                UpdateInterrupts();
+                ReleaseHeldSetup();
+            });
 
         Registers.CoreInterruptMask.Define(this)
             .WithReservedBits(0, 1)
@@ -493,6 +497,19 @@ public partial class DesignWare_USB_OTG : BasicDoubleWordPeripheral, IUSBDevice,
         IRQ.Set(interrupt);
     }
 
+    // a host reset is waiting for the soft disconnect to end, or the firmware has not cleared USBRST/ENUMDNE yet
+    private bool BusResetInProgress => hostResetPending || resetInterruptFlag.Value || enumerationFinishedInterruptFlag.Value;
+
+    private void ReleaseHeldSetup()
+    {
+        if(heldSetup != null && !BusResetInProgress)
+        {
+            var deliver = heldSetup;
+            heldSetup = null;
+            deliver();
+        }
+    }
+
     private void EnqueueHostReset()
     {
         if(softDisconnectedFlag.Value)
@@ -552,6 +569,7 @@ public partial class DesignWare_USB_OTG : BasicDoubleWordPeripheral, IUSBDevice,
     private IFlagRegisterField vbusSensingEnableFlag;
 
     private bool hostResetPending;
+    private Action heldSetup;
 
     private readonly EndpointInterruptMask allMaskIn;
     private readonly EndpointInterruptMask allMaskOut;
@@ -585,6 +603,12 @@ public partial class DesignWare_USB_OTG : BasicDoubleWordPeripheral, IUSBDevice,
         {
             if(!CheckIfSetup())
             {
+                return;
+            }
+            if(parent.BusResetInProgress)
+            {
+                // the firmware has not handled the bus reset yet (it re-arms EP0 on USBRST/ENUMDNE): hold the packet
+                parent.heldSetup = () => epOut.SetupPacketWrite(packet);
                 return;
             }
             epOut.SetupPacketWrite(packet);

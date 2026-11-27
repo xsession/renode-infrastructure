@@ -52,6 +52,19 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
 
         public override void OnGPIO(int number, bool value)
         {
+            if(number >= NumberOfPins && number < (1 + PeripheralFunctions) * NumberOfPins)
+            {
+                // inputs 32·(1 + f) + n: the output of peripheral f (0 = A, 1 = B, 2 = C, 3 = D) for pin n; it drives
+                // the pin while the PIO does not control it (PSR clear) and ABCDSR selects f
+                lock(innerLock)
+                {
+                    var slot = number - NumberOfPins;
+                    peripheralDriven[slot] = true;
+                    peripheralLevel[slot] = value;
+                    UpdateIOLine(slot % NumberOfPins);
+                }
+                return;
+            }
             if(!CheckPinNumber(number))
             {
                 return;
@@ -317,12 +330,15 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                 .WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => pullUpDisabled, name: "PUSR")
             ;
 
+            // ABCDSR1 (ABSR on the SAM3X: 0 = peripheral A, 1 = B) and ABCDSR2
             Registers.PeripheralSelect1.Define(this)
-                .WithTaggedFlags("ABCDSR1", 0, 32)
+                .WithValueField(0, 32, name: "ABCDSR1", valueProviderCallback: _ => abcdsr1,
+                    writeCallback: (_, value) => { abcdsr1 = (uint)value; UpdatePeripheralLines(); })
             ;
 
             Registers.PeripheralSelect2.Define(this)
-                .WithTaggedFlags("ABCDSR2", 0, 32)
+                .WithValueField(0, 32, name: "ABCDSR2", valueProviderCallback: _ => abcdsr2,
+                    writeCallback: (_, value) => { abcdsr2 = (uint)value; UpdatePeripheralLines(); })
             ;
 
             Registers.InputFilterSlowClockDisable.Define(this)
@@ -542,8 +558,26 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
             ;
         }
 
+        private void UpdatePeripheralLines()
+        {
+            for(var i = 0; i < NumberOfPins; i++)
+            {
+                UpdateIOLine(i);
+            }
+        }
+
         private void UpdateIOLine(int number)
         {
+            if(!enabled[number].Value)
+            {
+                var function = (int)((abcdsr1 >> number & 1) | (abcdsr2 >> number & 1) << 1);
+                var slot = function * NumberOfPins + number;
+                if(peripheralDriven[slot] && Connections[number].IsSet != peripheralLevel[slot])
+                {
+                    Connections[number].Set(peripheralLevel[slot]);
+                }
+                return;
+            }
             if((irqManager.PinDirection[number] & GPIOInterruptManager.Direction.Output) != 0 && enabled[number].Value)
             {
                 this.Log(LogLevel.Debug, "Setting connection on pin {0} to {1}", number, outputData[number].Value);
@@ -577,6 +611,10 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
         }
 
         private IFlagRegisterField[] enabled;
+        private uint abcdsr1, abcdsr2;
+        private readonly bool[] peripheralDriven = new bool[PeripheralFunctions * NumberOfPins];
+        private readonly bool[] peripheralLevel = new bool[PeripheralFunctions * NumberOfPins];
+        private const int PeripheralFunctions = 4;
         private IFlagRegisterField[] outputData;
         private IFlagRegisterField[] outputDataWriteEnabled;
         private IFlagRegisterField[] useAdditionalIrqMode;

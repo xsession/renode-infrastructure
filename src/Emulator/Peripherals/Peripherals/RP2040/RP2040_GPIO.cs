@@ -67,7 +67,8 @@ namespace Antmicro.Renode.Peripherals.RP2040
     /// </summary>
     public class RP2040_IOBank : RP2040_Peripheral, INumberedGPIOOutput, IGPIOReceiver,
         IRegisterablePeripheral<IGPIOReceiver, NumberRegistrationPoint<int>>, IRegisterablePeripheral<IGPIOReceiver, NullRegistrationPoint>,
-        IRegisterablePeripheral<IGPIOSender, NumberRegistrationPoint<int>>, IRegisterablePeripheral<IGPIOSender, NullRegistrationPoint>
+        IRegisterablePeripheral<IGPIOSender, NumberRegistrationPoint<int>>, IRegisterablePeripheral<IGPIOSender, NullRegistrationPoint>,
+        IPinDriveSource
     {
         public RP2040_IOBank(IMachine machine, RP2040_Pads pads = null, int resetBit = 5) : base(machine, resetBit)
         {
@@ -413,8 +414,13 @@ namespace Antmicro.Renode.Peripherals.RP2040
                 if(po) { o |= b; }
                 if(pe) { e |= b; }
             }
+            var driveChanged = outs != o || oes != e;
             outs = o;
             oes = e;
+            if(driveChanged)
+            {
+                DriveChanged?.Invoke();
+            }
             uint level = 0;
             for(var pin = 0; pin < Pins; pin++)
             {
@@ -533,6 +539,11 @@ namespace Antmicro.Renode.Peripherals.RP2040
         private readonly uint[] intf = new uint[12];
         private readonly uint[] funcOut = new uint[10];
         private readonly uint[] funcOe = new uint[10];
+        /// <summary>+1: the pad is driven high, -1: driven low, 0: output disabled.</summary>
+        public int PinDrive(int pin) => pin < 0 || pin >= Pins || (oes & (1u << pin)) == 0 ? 0 : ((outs & (1u << pin)) != 0 ? 1 : -1);
+
+        public event Action DriveChanged;
+
         private uint outs, oes, raw, inputs, padLevels, ext, extDriven;
         private readonly RP2040_Pads pads;
         private readonly Dictionary<int, List<double>> recorded = new Dictionary<int, List<double>>();

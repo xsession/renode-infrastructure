@@ -19,7 +19,7 @@ using Antmicro.Renode.Utilities;
 namespace Antmicro.Renode.Peripherals.GPIOPort
 {
     [AllowedTranslations(AllowedTranslation.WordToDoubleWord)]
-    public class STM32_GPIOPort : BaseGPIOPort, IDoubleWordPeripheral, ILocalGPIOReceiver
+    public class STM32_GPIOPort : BaseGPIOPort, IDoubleWordPeripheral, ILocalGPIOReceiver, IPinDriveSource
     {
         // invertedAFPins: List of pin configurations where each inner list contains the pin as the first element,
         // followed by AF numbers that should be inverted for that pin.
@@ -173,6 +173,18 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
             Connections[number].Set(value);
         }
 
+        /// <summary>+1: the pin drives high, -1: drives low (output mode), 0: not driven by the output latch.</summary>
+        public int PinDrive(int pin)
+        {
+            if(pin < 0 || pin >= NumberOfPins || mode[pin] != Mode.Output)
+            {
+                return 0;
+            }
+            return outputState[pin] ? 1 : -1;
+        }
+
+        public event Action DriveChanged;
+
         private void WriteState(ushort value)
         {
             for(var i = 0; i < NumberOfPins; i++)
@@ -187,11 +199,13 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
 
                 value >>= 1;
             }
+            DriveChanged?.Invoke();
         }
 
         private void ChangeMode(int number, Mode newMode)
         {
             mode[number] = newMode;
+            DriveChanged?.Invoke();
             alternateFunctionOutputs[number].IsConnected = newMode == Mode.AlternateFunction;
             if(newMode == Mode.AnalogMode)
             {

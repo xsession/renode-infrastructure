@@ -4,6 +4,7 @@
 // This file is licensed under the MIT License.
 // Full license text is available in 'licenses/MIT.txt'.
 //
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
@@ -33,12 +34,23 @@ namespace Antmicro.Renode.Peripherals.Timers
             Size = commonRegistersOffset + 0x100;
             RegistersCollection = new DoubleWordRegisterCollection(this, BuildRegisterMap(commonRegistersOffset));
 
-            Connections = new ReadOnlyDictionary<int, IGPIO>(
-                channels
-                    .SelectMany(channel => channel.IRQ)
-                    .Select((x, i) => new { Key = i, Value = (IGPIO)x })
-                    .ToDictionary(x => x.Key, x => x.Value)
-            );
+            // GPIO outputs: the channels' interrupts (9 each), then GTIOCnA and GTIOCnB of every channel
+            var connections = channels
+                .SelectMany(channel => channel.IRQ)
+                .Select((x, i) => new { Key = i, Value = (IGPIO)x })
+                .ToDictionary(x => x.Key, x => x.Value);
+            gtiocBase = connections.Count;
+            waves = new PwmCounter[TotalChannels];
+            for(var ch = 0; ch < TotalChannels; ch++)
+            {
+                connections[gtiocBase + 2 * ch] = new GPIO();
+                connections[gtiocBase + 2 * ch + 1] = new GPIO();
+                var n = ch;
+                waves[ch] = new PwmCounter(machine, 2);
+                waves[ch].PeriodStart += () => OnCycleEnd(n);
+                waves[ch].Match += which => OnCompare(n, which);
+            }
+            Connections = new ReadOnlyDictionary<int, IGPIO>(connections);
 
             Reset();
         }
@@ -56,7 +68,142 @@ namespace Antmicro.Renode.Peripherals.Timers
         public void WriteDoubleWord(long offset, uint value)
         {
             RegistersCollection.Write(offset, value);
+            var ch = offset / 0x100;
+            if(ch < TotalChannels)
+            {
+                var register = offset % 0x100;
+                if(register == (long)ChannelRegisters.SoftwareStart || register == (long)ChannelRegisters.SoftwareStop)
+                {
+                    for(var i = 0; i < TotalChannels; i++)
+                    {
+                        RefreshWaveform(i);
+                    }
+                }
+                else
+                {
+                    RefreshWaveform((int)ch);
+                }
+            }
         }
+
+        // ---- GTIOCnA/B waveform (saw-wave up-counting PWM, as the FSP PWM driver sets it up) ----
+
+        private uint Reg(int ch, ChannelRegisters r, int index = 0) => RegistersCollection.Read(0x100 * ch + (long)r + 4 * index);
+
+        private void RefreshWaveform(int ch)
+        {
+            var wave = waves[ch];
+            var gtcr = Reg(ch, ChannelRegisters.TimerControl);
+            var tpcs = (gtcr >> 24) & 7;
+            wave.Frequency = peripheralClockDFrequency / Math.Pow(4, Math.Min(tpcs, 5));
+            wave.Top = Math.Max(1, (ulong)Reg(ch, ChannelRegisters.CycleSetting));
+            wave.Compare[0] = Reg(ch, ChannelRegisters.CompareCaptureA);
+            wave.Compare[1] = Reg(ch, ChannelRegisters.CompareCaptureA, 1);
+            var enabled = channels[ch].Enable;
+            if(enabled && !wave.Running)
+            {
+                // count start: the pins take their initial levels (GTIOA/GTIOB bit 4)
+                var gtior = Reg(ch, ChannelRegisters.IOControl);
+                gtioc[2 * ch] = (gtior & (1u << 4)) != 0;
+                gtioc[2 * ch + 1] = (gtior & (1u << 20)) != 0;
+                wave.Start();
+            }
+            else if(!enabled && wave.Running)
+            {
+                wave.Stop();
+                var gtior = Reg(ch, ChannelRegisters.IOControl);
+                if((gtior & (1u << 7)) == 0)
+                {
+                    gtioc[2 * ch] = (gtior & (1u << 6)) != 0;           // OADFLT
+                }
+                if((gtior & (1u << 23)) == 0)
+                {
+                    gtioc[2 * ch + 1] = (gtior & (1u << 22)) != 0;      // OBDFLT
+                }
+            }
+            wave.Reschedule();
+            UpdateGtioc(ch);
+        }
+
+        private static bool Act(bool level, uint action)
+        {
+            switch(action & 3)
+            {
+            case 1: return false;
+            case 2: return true;
+            case 3: return !level;
+            default: return level;
+            }
+        }
+
+        private void OnCompare(int ch, int which)
+        {
+            var gtior = Reg(ch, ChannelRegisters.IOControl);
+            gtioc[2 * ch + which] = Act(gtioc[2 * ch + which], gtior >> (which == 0 ? 0 : 16));
+            UpdateGtioc(ch);
+        }
+
+        private void OnCycleEnd(int ch)
+        {
+            var gtber = Reg(ch, ChannelRegisters.BufferEnable);
+            var baseOffset = 0x100 * ch;
+            if((gtber & 1) == 0)
+            {
+                // GTCCRC -> GTCCRA and GTCCRE -> GTCCRB (single buffer); BD0 disables the transfer
+                if(((gtber >> 16) & 3) != 0)
+                {
+                    RegistersCollection.Write(baseOffset + (long)ChannelRegisters.CompareCaptureA, Reg(ch, ChannelRegisters.CompareCaptureA, 2));
+                }
+                if(((gtber >> 18) & 3) != 0)
+                {
+                    RegistersCollection.Write(baseOffset + (long)ChannelRegisters.CompareCaptureA + 4, Reg(ch, ChannelRegisters.CompareCaptureA, 3));
+                }
+            }
+            if((gtber & 2) == 0 && ((gtber >> 20) & 3) != 0)
+            {
+                RegistersCollection.Write(baseOffset + (long)ChannelRegisters.CycleSetting, Reg(ch, ChannelRegisters.CycleSettingBuffer));
+            }
+            var wave = waves[ch];
+            wave.Top = Math.Max(1, (ulong)Reg(ch, ChannelRegisters.CycleSetting));
+            wave.Compare[0] = Reg(ch, ChannelRegisters.CompareCaptureA);
+            wave.Compare[1] = Reg(ch, ChannelRegisters.CompareCaptureA, 1);
+            var gtior = Reg(ch, ChannelRegisters.IOControl);
+            gtioc[2 * ch] = Act(gtioc[2 * ch], gtior >> 2);
+            gtioc[2 * ch + 1] = Act(gtioc[2 * ch + 1], gtior >> 18);
+            UpdateGtioc(ch);
+        }
+
+        private void UpdateGtioc(int ch)
+        {
+            var gtior = Reg(ch, ChannelRegisters.IOControl);
+            var duty = Reg(ch, ChannelRegisters.CountDirectionAndDutySetting);
+            for(var which = 0; which < 2; which++)
+            {
+                if((gtior & (1u << (which == 0 ? 8 : 24))) == 0)
+                {
+                    continue;   // OAE / OBE: output disabled
+                }
+                var level = gtioc[2 * ch + which];
+                var forced = (duty >> (which == 0 ? 16 : 24)) & 3;     // OADTY / OBDTY: 2 = 0 %, 3 = 100 %
+                if(forced == 2)
+                {
+                    level = false;
+                }
+                else if(forced == 3)
+                {
+                    level = true;
+                }
+                var gpio = Connections[gtiocBase + 2 * ch + which];
+                if(gpio.IsSet != level)
+                {
+                    gpio.Set(level);
+                }
+            }
+        }
+
+        private readonly PwmCounter[] waves;
+        private readonly bool[] gtioc = new bool[32];
+        private readonly int gtiocBase;
 
         public long Size { get; }
 

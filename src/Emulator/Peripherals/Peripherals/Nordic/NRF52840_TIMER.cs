@@ -84,7 +84,8 @@ namespace Antmicro.Renode.Peripherals.Nordic
                     W(0x540 + (task - 0x40), (uint)Now());
                     if(running)
                     {
-                        Reschedule();
+                        // drivers capture on every tick read (mbed's us_ticker): keep the pending match if it stays
+                        Reschedule(keepIfUnchanged: true);
                     }
                 }
                 break;
@@ -142,12 +143,13 @@ namespace Antmicro.Renode.Peripherals.Nordic
 
         /// <summary>Schedule the next compare match. Ticks are counted from <c>startTime</c> (where the counter was
         /// <c>offset</c>); <c>doneTick</c> is the last tick whose matches were already raised, so a match is never
-        /// raised twice and rounding of the virtual time cannot make it fire early.</summary>
-        private void Reschedule()
+        /// raised twice and rounding of the virtual time cannot make it fire early. With <c>keepIfUnchanged</c> an
+        /// already pending match for the same tick is kept instead of being replaced by a new scheduled action.</summary>
+        private void Reschedule(bool keepIfUnchanged = false)
         {
-            token++;
             if(!running || Mode() != 0)
             {
+                token++;
                 return;
             }
             var mask = Mask();
@@ -172,12 +174,19 @@ namespace Antmicro.Renode.Peripherals.Nordic
                 }
                 best = Math.Min(best, k);
             }
+            if(keepIfUnchanged && scheduledToken == token && scheduledTarget == best)
+            {
+                return;
+            }
+            token++;
             if(best == ulong.MaxValue)
             {
                 return;
             }
             var t = token;
             var target = best;
+            scheduledToken = t;
+            scheduledTarget = best;
             var delay = Math.Max(0, target / Frequency() - (Elapsed() - startTime).TotalSeconds);
             machine.ScheduleAction(TimeInterval.FromSeconds(delay), _ =>
             {
@@ -229,5 +238,7 @@ namespace Antmicro.Renode.Peripherals.Nordic
         private TimeInterval startTime;
         private ulong doneTick = ulong.MaxValue;
         private int token;
+        private int scheduledToken = -1;
+        private ulong scheduledTarget;
     }
 }

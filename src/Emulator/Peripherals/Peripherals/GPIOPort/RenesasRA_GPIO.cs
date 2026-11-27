@@ -5,6 +5,7 @@
 // Full license text is available in 'licenses/MIT.txt'.
 //
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -16,7 +17,7 @@ using Antmicro.Renode.Peripherals.Bus.Wrappers;
 
 namespace Antmicro.Renode.Peripherals.GPIOPort
 {
-    public abstract class RenesasRA_GPIO : BaseGPIOPort, IDoubleWordPeripheral, IWordPeripheral, IProvidesRegisterCollection<WordRegisterCollection>, IKnownSize
+    public abstract class RenesasRA_GPIO : BaseGPIOPort, IDoubleWordPeripheral, IWordPeripheral, IProvidesRegisterCollection<WordRegisterCollection>, IKnownSize, IPinDriveSource
     {
         public RenesasRA_GPIO(IMachine machine, int portNumber, int numberOfConnections, RenesasRA_GPIOMisc pfsMisc) : base(machine, numberOfConnections)
         {
@@ -27,6 +28,8 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
             usedAsIRQ = new IFlagRegisterField[numberOfConnections];
             pullUp = new IFlagRegisterField[numberOfConnections];
             externallyDriven = new bool[numberOfConnections];
+            pmr = new bool[numberOfConnections];
+            psel = new int[numberOfConnections];
             outputLatch = new bool[numberOfConnections];
 
             this.pfsMisc = pfsMisc;
@@ -168,6 +171,20 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
 
         public override void OnGPIO(int number, bool value)
         {
+            if(number >= PeripheralSlots && number < PeripheralSlots * (1 + PeripheralFunctions))
+            {
+                // inputs 32·(1 + PSEL) + n: the output of peripheral function PSEL for pin n (GPT GTIOC: PSEL 3); it drives
+                // the pin while PFS.PMR is set and PFS.PSEL selects that function
+                var slot = number - PeripheralSlots;
+                peripheralDriven[slot] = true;
+                peripheralLevel[slot] = value;
+                var pin = slot % PeripheralSlots;
+                if(pin < NumberOfConnections)
+                {
+                    UpdatePeripheralPin(pin);
+                }
+                return;
+            }
             if(!CheckPinNumber(number))
             {
                 return;
@@ -370,14 +387,18 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
             PFSRegisterBytes.PFS1.DefineMany(PinConfigurationRegistersCollection, (uint)NumberOfConnections, (register, idx) =>
             {
                 register
-                    .WithTaggedFlag("PMR", 0)
+                    .WithFlag(0, name: "PMR",
+                        valueProviderCallback: _ => pmr[idx],
+                        writeCallback: (_, value) => { pmr[idx] = value; UpdatePeripheralPin(idx); })
                     .WithReservedBits(1, 7)
                 ;
             }, stepInBytes: 4);
             PFSRegisterBytes.PFS0.DefineMany(PinConfigurationRegistersCollection, (uint)NumberOfConnections, (register, idx) =>
             {
                 register
-                    .WithTag("PSEL", 0, 5)
+                    .WithValueField(0, 5, name: "PSEL",
+                        valueProviderCallback: _ => (ulong)psel[idx],
+                        writeCallback: (_, value) => { psel[idx] = (int)value; UpdatePeripheralPin(idx); })
                     .WithReservedBits(5, 3)
                 ;
             }, stepInBytes: 4);
@@ -398,9 +419,49 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
             return value;
         }
 
+        /// <summary>+1: the pin drives high, -1: drives low, 0: input (high impedance).</summary>
+        public int PinDrive(int pin)
+        {
+            if(pin < 0 || pin >= NumberOfConnections || pinDirection[pin] == null)
+            {
+                return 0;
+            }
+            if(PeripheralControls(pin))
+            {
+                return peripheralLevel[psel[pin] * PeripheralSlots + pin] ? 1 : -1;
+            }
+            return pinDirection[pin].Value == Direction.Output ? (outputLatch[pin] ? 1 : -1) : 0;
+        }
+
+        public event Action DriveChanged;
+
+        private bool PeripheralControls(int index) => pmr[index] && psel[index] < PeripheralFunctions && peripheralDriven[psel[index] * PeripheralSlots + index];
+
+        private void UpdatePeripheralPin(int index)
+        {
+            bool level;
+            if(PeripheralControls(index))
+            {
+                level = peripheralLevel[psel[index] * PeripheralSlots + index];
+            }
+            else
+            {
+                level = pinDirection[index] != null && pinDirection[index].Value == Direction.Output && outputLatch[index];
+            }
+            if(Connections[index].IsSet != level)
+            {
+                Connections[index].Set(level);
+            }
+        }
+
         private void SetOutputData(int index, bool value)
         {
             outputLatch[index] = value;
+            DriveChanged?.Invoke();
+            if(PeripheralControls(index))
+            {
+                return;
+            }
 
             // When we set value in PODR, actual GPIO state will change only
             // if PDR is set to Output (Input always will be set to false)
@@ -413,6 +474,11 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
         private void SetDirection(int index, Direction value)
         {
             pinDirection[index].Value = value;
+            DriveChanged?.Invoke();
+            if(PeripheralControls(index))
+            {
+                return;
+            }
             var connection = Connections[index];
 
             if(value == Direction.Input)
@@ -462,6 +528,12 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
         private readonly IFlagRegisterField[] usedAsIRQ;
         private readonly IFlagRegisterField[] pullUp;
         private readonly bool[] externallyDriven;
+        private readonly bool[] pmr;
+        private readonly int[] psel;
+        private readonly bool[] peripheralDriven = new bool[PeripheralFunctions * PeripheralSlots];
+        private readonly bool[] peripheralLevel = new bool[PeripheralFunctions * PeripheralSlots];
+        private const int PeripheralSlots = 32;
+        private const int PeripheralFunctions = 32;
 
         protected class InterruptOutput
         {

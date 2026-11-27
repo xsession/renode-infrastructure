@@ -64,8 +64,14 @@ namespace Antmicro.Renode.Peripherals.Sensors
         {
             Registers.WhoAmI.Define(this, 0xB1);
             Registers.CtrlReg1.Define(this).WithValueField(0, 8, name: "ctrl_reg1");
-            Registers.CtrlReg2.Define(this).WithValueField(0, 8, name: "ctrl_reg2")
-                .WithWriteCallback((_, val) => { if((val & 0x04) != 0) Reset(); if((val & 0x01) != 0) UpdateReadout(); });
+            // ONE_SHOT (bit 0) and SWRESET (bit 2) complete at once and read back as 0, as drivers wait for that
+            Registers.CtrlReg2.Define(this).WithValueField(0, 8, out ctrlReg2, name: "ctrl_reg2")
+                .WithWriteCallback((_, val) =>
+                {
+                    if((val & 0x04) != 0) Reset();
+                    if((val & 0x01) != 0) UpdateReadout();
+                    ctrlReg2.Value &= ~0x05UL;
+                });
             Registers.StatusReg.Define(this, 0x03);
             Registers.PressOutXL.Define(this).WithValueField(0, 8, out pXL, FieldMode.Read);
             Registers.PressOutL.Define(this).WithValueField(0, 8, out pL, FieldMode.Read);
@@ -88,7 +94,7 @@ namespace Antmicro.Renode.Peripherals.Sensors
             tH.Value = (byte)((rawT >> 8) & 0xFF);
         }
 
-        private IValueRegisterField pXL, pL, pH, tL, tH;
+        private IValueRegisterField pXL, pL, pH, tL, tH, ctrlReg2;
         private int registerAddress;
 
         private enum Registers : int

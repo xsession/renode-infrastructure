@@ -45,7 +45,14 @@ namespace Antmicro.Renode.Peripherals.Timers
             {
                 channels[i] = new CaptureCompareChannel(this, i);
             }
+            // outputs 0-3: OC1-OC4; 4-7: the complementary outputs OC1N-OC4N (advanced timers; dead time is not modelled)
             connections = Enumerable.Range(0, NumberOfCCChannels).ToDictionary(i => i, i => (IGPIO)channels[i].Connection);
+            for(var i = 0; i < NumberOfCCChannels; ++i)
+            {
+                var ch = channels[i];
+                connections[NumberOfCCChannels + i] = ch.Complementary;
+                ch.Connection.AddStateChangedHook(_ => ch.UpdateComplementary());
+            }
 
             LimitReached += delegate
             {
@@ -74,7 +81,8 @@ namespace Antmicro.Renode.Peripherals.Timers
                 for(var i = 0; i < NumberOfCCChannels; ++i)
                 {
                     var channel = channels[i];
-                    channel.UpdateTimer();
+                    // a new up-counting period starts from 0 (the counter may still read ARR at this instant)
+                    channel.UpdateTimer(Direction == Direction.Ascending ? 0UL : (ulong?)null);
                     if(!channel.Timer.Enabled || !channel.IsOutputMode)
                     {
                         continue;
@@ -342,19 +350,19 @@ namespace Antmicro.Renode.Peripherals.Timers
                 {(long)Registers.CaptureOrCompareEnable, new DoubleWordRegister(this)
                     .WithFlag(0, valueProviderCallback: _ => channels[0].OutputEnable, writeCallback: (_, val) => WriteCaptureCompareOutputEnable(0, val), name: "Capture/Compare 1 enable (CC1E)")
                     .WithFlag(1, out channels[0].Polarity, name: "Capture/Compare 1 output polarity (CC1P)")
-                    .WithTaggedFlag("Capture/Compare 1 complementary output enable (CC1NE)", 2)
+                    .WithFlag(2, valueProviderCallback: _ => channels[0].ComplementaryEnable, writeCallback: (_, val) => WriteComplementaryOutputEnable(0, val), name: "Capture/Compare 1 complementary output enable (CC1NE)")
                     .WithFlag(3, out channels[0].ComplementaryPolarity, name: "Capture/Compare 1 complementary output polarity (CC1NP)")
                     .WithFlag(4, valueProviderCallback: _ => channels[1].OutputEnable, writeCallback: (_, val) => WriteCaptureCompareOutputEnable(1, val), name: "Capture/Compare 2 enable (CC2E)")
                     .WithFlag(5, out channels[1].Polarity, name: "Capture/Compare 2 output polarity (CC2P)")
-                    .WithTaggedFlag("Capture/Compare 2 complementary output enable (CC2NE)", 6)
+                    .WithFlag(6, valueProviderCallback: _ => channels[1].ComplementaryEnable, writeCallback: (_, val) => WriteComplementaryOutputEnable(1, val), name: "Capture/Compare 2 complementary output enable (CC2NE)")
                     .WithFlag(7, out channels[1].ComplementaryPolarity, name: "Capture/Compare 2 complementary output polarity (CC2NP)")
                     .WithFlag(8, valueProviderCallback: _ => channels[2].OutputEnable, writeCallback: (_, val) => WriteCaptureCompareOutputEnable(2, val), name: "Capture/Compare 3 enable (CC3E)")
                     .WithFlag(9, out channels[2].Polarity, name: "Capture/Compare 3 output polarity (CC3P)")
-                    .WithTaggedFlag("Capture/Compare 3 complementary output enable (CC3NE)", 10)
+                    .WithFlag(10, valueProviderCallback: _ => channels[2].ComplementaryEnable, writeCallback: (_, val) => WriteComplementaryOutputEnable(2, val), name: "Capture/Compare 3 complementary output enable (CC3NE)")
                     .WithFlag(11, out channels[2].ComplementaryPolarity, name: "Capture/Compare 3 complementary output polarity (CC3NP)")
                     .WithFlag(12, valueProviderCallback: _ => channels[3].OutputEnable, writeCallback: (_, val) => WriteCaptureCompareOutputEnable(3, val), name: "Capture/Compare 4 enable (CC4E)")
                     .WithFlag(13, out channels[3].Polarity, name: "Capture/Compare 4 output polarity (CC4P)")
-                    .WithReservedBits(14, 1)
+                    .WithFlag(14, valueProviderCallback: _ => channels[3].ComplementaryEnable, writeCallback: (_, val) => WriteComplementaryOutputEnable(3, val), name: "Capture/Compare 4 complementary output enable (CC4NE)")
                     .WithFlag(15, out channels[3].ComplementaryPolarity, name: "Capture/Compare 4 complementary output polarity (CC4NP)")
                     .WithReservedBits(16, 16)
                 },
@@ -766,11 +774,18 @@ namespace Antmicro.Renode.Peripherals.Timers
             }
         }
 
+        private void WriteComplementaryOutputEnable(int i, bool value)
+        {
+            channels[i].ComplementaryEnable = value;
+            channels[i].UpdateTimer();
+            channels[i].UpdateComplementary();
+        }
+
         private void WriteCaptureCompareOutputEnable(int i, bool value)
         {
             channels[i].OutputEnable = value;
             channels[i].UpdateTimer();
-            if(!value)
+            if(!value && !channels[i].ComplementaryEnable)
             {
                 channels[i].Connection.Unset();
             }
@@ -897,6 +912,22 @@ namespace Antmicro.Renode.Peripherals.Timers
                 this.parent = parent;
                 Index = index;
                 Connection = new GPIO();
+                Complementary = new GPIO();
+            }
+
+            public GPIO Complementary { get; }
+
+            public bool ComplementaryEnable;
+
+            // OCxN: the complement of the reference signal, with its own polarity
+            public void UpdateComplementary()
+            {
+                var reference = Connection.IsSet ^ (Polarity != null && Polarity.Value);
+                var level = ComplementaryEnable && (!reference ^ (ComplementaryPolarity != null && ComplementaryPolarity.Value));
+                if(Complementary.IsSet != level)
+                {
+                    Complementary.Set(level);
+                }
             }
 
             public void Reset()
@@ -905,6 +936,7 @@ namespace Antmicro.Renode.Peripherals.Timers
                 InterruptFlag = false;
                 InterruptEnable = false;
                 OutputEnable = false;
+                ComplementaryEnable = false;
                 EdgeCounter = 0;
                 InputPrescalerValue = InputPrescaler.One;
                 DmaEnable = false;
@@ -931,12 +963,19 @@ namespace Antmicro.Renode.Peripherals.Timers
                 Signal = value;
             }
 
-            public void UpdateTimer()
+            public void UpdateTimer(ulong? count = null)
             {
-                Timer.Enabled = parent.Enabled && IsInterruptOrOutputEnabled && parent.Value < Timer.Limit;
+                // the compare timer counts with the main counter's clock, which the RCC may have changed since
+                if(Timer.Frequency != parent.Frequency)
+                {
+                    Timer.Frequency = parent.Frequency;
+                }
+                Timer.Divider = parent.Divider;
+                var value = count ?? parent.Value;
+                Timer.Enabled = parent.Enabled && IsInterruptOrOutputEnabled && value < Timer.Limit;
                 if(Timer.Enabled)
                 {
-                    Timer.Value = parent.Value;
+                    Timer.Value = value;
                 }
                 Timer.Direction = parent.Direction;
             }
@@ -947,7 +986,7 @@ namespace Antmicro.Renode.Peripherals.Timers
 
             public bool IsOutputMode => Mode == CaptureCompareSelection.Output;
 
-            public bool IsInterruptOrOutputEnabled => InterruptEnable || OutputEnable;
+            public bool IsInterruptOrOutputEnabled => InterruptEnable || OutputEnable || ComplementaryEnable;
 
             public bool IsDirectInput => Mode == CaptureCompareSelection.InputTiSame;
 
