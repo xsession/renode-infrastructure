@@ -33,8 +33,8 @@ namespace Antmicro.Renode.Peripherals.Concerto
     /// requested by its mapped peripheral moves items while the request stays high (up to ARBSIZE per
     /// arbitration; a basic transfer stops when the request drops). At the end the channel is disabled
     /// (ENA cleared, XFERMODE stop) and the peripheral is told through output 4 c + e (a pulse:
-    /// connect it to the peripheral's DMA-done input); software-requested channels pulse
-    /// <see cref="SoftwareIRQ"/>. Bus errors set ERRCLR and <see cref="ErrorIRQ"/>. Data moves at once; the
+    /// connect it to the peripheral's DMA-done input); software-requested transfers pulse that output too when
+    /// it is connected (a peripheral's channel), else <see cref="SoftwareIRQ"/>. Bus errors set ERRCLR and <see cref="ErrorIRQ"/>. Data moves at once; the
     /// completion pulse of a software-requested transfer comes 2 M3 cycles per item later (its bus time), so
     /// code that restarts the transfer from its interrupt leaves the CPU time in between, as on silicon.
     /// </summary>
@@ -203,12 +203,14 @@ namespace Antmicro.Renode.Peripherals.Concerto
             try
             {
                 bool progressed;
+                var pulsed = false;
                 do
                 {
+                    progressed = Run(c, software, pulsed);
+                    pulsed = again[c];      // a request that came (and may have gone) while the channel was busy
                     again[c] = false;
-                    progressed = Run(c, software);
                 }
-                while(progressed && (ena & (1u << c)) != 0 && (again[c] || (!software && PeripheralRequest(c))));
+                while(progressed && (ena & (1u << c)) != 0 && (pulsed || (!software && PeripheralRequest(c))));
             }
             finally
             {
@@ -218,7 +220,7 @@ namespace Antmicro.Renode.Peripherals.Concerto
 
         private ulong Struct(int c, bool alternate) => ctlbase + (alternate ? 0x200u : 0u) + 16u * (uint)c;
 
-        private bool Run(int c, bool software)
+        private bool Run(int c, bool software, bool pulsed = false)
         {
             var guard = 0;
             var any = false;
@@ -241,7 +243,9 @@ namespace Antmicro.Renode.Peripherals.Concerto
                 var moved = 0u;
                 while(remaining > 0)
                 {
-                    if(!whole && moved > 0 && (moved >= arb || !PeripheralRequest(c)))
+                    // a peripheral request moves items only while it is high (a pulse seen while the channel was
+                    // busy still moves one)
+                    if(!whole && (moved >= arb || (!PeripheralRequest(c) && !(pulsed && moved == 0))))
                     {
                         break;
                     }
@@ -337,14 +341,18 @@ namespace Antmicro.Renode.Peripherals.Concerto
 
         private void Done(int c, bool software)
         {
+            var peripheral = Connections[4 * c + (int)Math.Min(3u, Map(c))];
             if(software)
             {
+                // a software request on a peripheral's channel completes on the peripheral's interrupt (SPRUH22
+                // 16.3.9), on the software channel interrupt otherwise
                 var ns = swItems[c] * 2 * 1e9 / Math.Max(1UL, clocks?.M3Clk ?? 75000000UL);
                 swItems[c] = 0;
-                machine.ScheduleAction(TimeInterval.FromNanoseconds((ulong)Math.Max(1, Math.Round(ns))), _ => SoftwareIRQ.Blink());
+                var target = peripheral.IsConnected ? (IGPIO)peripheral : SoftwareIRQ;
+                machine.ScheduleAction(TimeInterval.FromNanoseconds((ulong)Math.Max(1, Math.Round(ns))), _ => target.Blink());
                 return;
             }
-            Connections[4 * c + (int)Math.Min(3u, Map(c))].Blink();
+            peripheral.Blink();
         }
 
         private uint Read32(ulong a) => machine.SystemBus.ReadDoubleWord(a, cpu);
@@ -370,7 +378,7 @@ namespace Antmicro.Renode.Peripherals.Concerto
     /// Slave (MS): the module is itself an <see cref="ISPIPeripheral"/>; words written to DR wait in an
     /// 8-entry TX FIFO and go out as the master clocks (bytes low first for frames over 8 bits), received
     /// words enter the RX FIFO. <c>ExternalLoopback</c> is a TX-to-RX jumper. <c>WireSlave</c> connects another
-    /// SSI as this master's device (board jumpers);
+    /// SSI as this master's device (board jumpers); <c>SetChipSelect</c> gates the device with a GPIO chip select;
     /// a master wired so keeps its words in an 8-entry TX FIFO and sends one per frame time (DSS + 1 bits at
     /// M3 clock / (CPSDVSR (1 + SCR))), so the slave's interrupts keep up as on silicon.
     /// GPIO inputs 0/1 are the uDMA done signals (RX/TX), which pulse IRQ.
@@ -478,6 +486,23 @@ namespace Antmicro.Renode.Peripherals.Concerto
         {
             wired = slave;
         }
+
+        /// <summary>
+        /// The attached device's chip select is GPIO <paramref name="gpio"/> (driven by software, as the SD card's
+        /// PD3 in TI's sd_card example): while the pin is high the device sees no frames and the master reads
+        /// all ones; the first frame after the pin went high (and low again) starts a new transaction for the
+        /// device (FinishTransmission).
+        /// </summary>
+        public void SetChipSelect(Concerto_Pins pins, int gpio)
+        {
+            csPins = pins;
+            csPin = gpio;
+            csSelected = false;
+        }
+
+        private Concerto_Pins csPins;
+        private int csPin;
+        private bool csSelected;
 
         // ---- ISPIPeripheral: this SSI as a slave ----
         public byte Transmit(byte data)
@@ -666,9 +691,19 @@ namespace Antmicro.Renode.Peripherals.Concerto
             {
                 received = WordPeer(value);
             }
+            else if(csPins != null && csPins.PinLevel(csPin))
+            {
+                received = mask;        // device not selected: its data-out floats high
+                csSelected = false;
+            }
             else
             {
                 var dev = (ISPIPeripheral)wired ?? ChildCollection.Values.FirstOrDefault();
+                if(csPins != null && !csSelected)
+                {
+                    dev?.FinishTransmission();      // the chip select went high since the last frame: new transaction
+                    csSelected = true;
+                }
                 received = dev == null ? mask : dev.Transmit((byte)value);
                 if(bits > 8 && dev != null)
                 {

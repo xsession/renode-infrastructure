@@ -174,7 +174,9 @@ namespace Antmicro.Renode.Peripherals.CPU
                 {
                     break;
                 }
-                var paddr = Le32(sh + 8);
+                // s_paddr (+8) is the run address, s_vaddr (+12) the load address: sections that run from RAM
+                // (.TI.ramfunc) load into flash and are copied by the program
+                var paddr = Le32(sh + 12);
                 var words = Le32(sh + 16);
                 var raw = (int)Le32(sh + 20);
                 var flags = Le32(sh + 40);

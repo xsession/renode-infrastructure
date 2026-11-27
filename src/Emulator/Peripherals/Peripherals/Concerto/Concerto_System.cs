@@ -1077,7 +1077,7 @@ namespace Antmicro.Renode.Peripherals.Concerto
     /// <summary>
     /// Stand-in for the C28 analog subsystem functions of the C-Boot ROM (SPRUH22 10.5.1), written when the
     /// platform is created (MappedMemory keeps its contents over machine resets, so they survive): C28 code at word 0x3F8100 of <c>bootRom</c> (the C-Boot ROM at 0x3F8000) and the function
-    /// pointers in <c>otp</c> (TI OTP at word 0x240200) that F28M35x_GlobalPrototypes.h calls through:
+    /// pointers in <c>otp</c> (TI OTP at word 0x240000) that F28M35x_GlobalPrototypes.h calls through:
     /// AnalogClockEnable (0x240214), AnalogClockDisable (0x240216), ReadAnalogClockStatus (0x240218),
     /// InitAnalogSystemClock (0x24021E, returns 0xA005) and Device_Cal (0x240220, returns at once).
     /// AnalogConfig1/2 are kept at words 0x3F80F0/0x3F80F1; enabling succeeds at once (returns 0).
@@ -1104,6 +1104,14 @@ namespace Antmicro.Renode.Peripherals.Concerto
                 }
                 m.WriteBytes(2 * word, b, 0, b.Length);
             }
+            // erased OTP (the first write allocates the memory zero-filled; the Flash API reads the TI OTP
+            // settings at word 0x2400A8 and accepts the erased values)
+            var erased = new byte[otp.Size];
+            for(var i = 0; i < erased.Length; i++)
+            {
+                erased[i] = 0xFF;
+            }
+            otp.WriteBytes(0, erased, 0, erased.Length);
             Words(bootRom, 0x0F0, new ushort[] { 0, 0 });
             Words(bootRom, 0x100, Stub);
             var table = new ushort[0x0E];
@@ -1117,7 +1125,7 @@ namespace Antmicro.Renode.Peripherals.Concerto
             Pointer(0x18, 0x3F8113);
             Pointer(0x1E, 0x3F811B);
             Pointer(0x20, 0x3F811E);
-            Words(otp, 0x14, table);
+            Words(otp, 0x214, table);
         }
 
         // cl2000/asm2000 (tools/concerto/README.md): enable/disable OR/AND the mask into the selected
