@@ -37,10 +37,15 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void Reset()
         {
-            if(ReleaseOnReset)
+            if(ReleaseOnReset || !Pressed)
             {
-                Press();
-                Release();
+                // A released button only puts its line back to the released level. A press-and-release here would
+                // reach the receivers after the reset (the GPIO goes through the time domain) as a press pulse that
+                // an edge trigger configured by the restarted firmware sees, which the real board never does.
+                IRQ.Unset();
+                SetGPIO(Inverted);
+                Pressed = false;
+                OnStateChange(false);
             }
             else
             {

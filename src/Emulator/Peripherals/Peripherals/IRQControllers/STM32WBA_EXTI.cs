@@ -4,6 +4,7 @@
 // This file is licensed under the MIT License.
 // Full license text is available in 'licenses/MIT.txt'.
 //
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 
@@ -43,6 +44,8 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
         public override void Reset()
         {
             base.Reset();
+            // the levels the lines see are taken again below, with all triggers off, so the reset raises no event
+            Array.Clear(lineLevels, 0, lineLevels.Length);
             foreach(var connection in Connections.Values)
             {
                 connection.Unset();
@@ -75,17 +78,19 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 {
                     BitHelper.ForeachActiveBit(value & core.InterruptMask.Value, bit =>
                     {
+                        // a software interrupt pends like a rising edge (RPR1)
+                        core.PendingRaisingInterrupts.Value |= 1UL << bit;
                         Connections[bit].Set();
                     });
                 });
 
             RegistersCollection.DefineRegister((long)Registers.RaisingTriggerPending)
-                .WithValueField(0, numberOfLines, out core.PendingRaisingInterrupts,
-                    writeCallback: (_, val) => BitHelper.ForeachActiveBit(val, x => Connections[x].Unset()), name: "RPIF");
+                .WithValueField(0, numberOfLines, out core.PendingRaisingInterrupts, FieldMode.Read | FieldMode.WriteOneToClear,
+                    writeCallback: (_, val) => BitHelper.ForeachActiveBit(val, x => UpdateLine((byte)x)), name: "RPIF");
 
             RegistersCollection.DefineRegister((long)Registers.FallingTriggerPending)
-                .WithValueField(0, numberOfLines, out core.PendingFallingInterrupts,
-                    writeCallback: (_, val) => BitHelper.ForeachActiveBit(val, x => Connections[x].Unset()), name: "FPIF");
+                .WithValueField(0, numberOfLines, out core.PendingFallingInterrupts, FieldMode.Read | FieldMode.WriteOneToClear,
+                    writeCallback: (_, val) => BitHelper.ForeachActiveBit(val, x => UpdateLine((byte)x)), name: "FPIF");
 
             RegistersCollection.DefineRegister((long)Registers.SecurityConfiguration);
 
@@ -121,7 +126,19 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
         private readonly IValueRegisterField[] extiMappings = new IValueRegisterField[GpioPins];
 
         private const uint InterruptSelectionRegistersCount = 4;
+        // the line output stays up while either of its pending flags is set
+        private void UpdateLine(byte line)
+        {
+            var mask = 1UL << line;
+            if(((core.PendingRaisingInterrupts.Value | core.PendingFallingInterrupts.Value) & mask) == 0)
+            {
+                Connections[line].Unset();
+            }
+        }
+
         private const int GpioPins = 16;
+
+        private readonly bool[] lineLevels = new bool[GpioPins];
         private const int NumberOfPortsPerInterruptSelectionRegister = GpioPins / (int)InterruptSelectionRegistersCount;
 
         private class InternalReceiver : IGPIOReceiver
@@ -151,9 +168,18 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                 if((int)parent.extiMappings[pinNumber].Value == portNumber)
                 {
                     var value = state[pinNumber];
+                    // the triggers are edge detectors: only a change of the level the line sees (an input edge, or a
+                    // mux switch to a port at another level) can raise an event, not a level that is re-sent
+                    if(parent.lineLevels[pinNumber] == value)
+                    {
+                        return;
+                    }
+                    parent.lineLevels[pinNumber] = value;
                     if(parent.core.CanSetInterruptValue((byte)pinNumber, value, out var _))
                     {
-                        parent.core.UpdatePendingValue((byte)pinNumber, true);
+                        // a rising edge pends in RPR1, a falling one in FPR1
+                        var pending = value ? parent.core.PendingRaisingInterrupts : parent.core.PendingFallingInterrupts;
+                        pending.Value |= 1UL << pinNumber;
                         parent.Connections[pinNumber].Set(true);
                     }
                 }

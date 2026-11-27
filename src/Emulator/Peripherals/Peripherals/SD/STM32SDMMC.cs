@@ -182,8 +182,10 @@ namespace Antmicro.Renode.Peripherals.SD
                 .WithTaggedFlag("Data transfer Hold (DHOLD)", 9)
                 .WithFlag(10, out dBckEnd, FieldMode.Read, name: "Data block sent/received (DBCKEND)")
                 .WithFlag(11, FieldMode.Read, name: "Command transfer in progress (CMDACT)", valueProviderCallback: _ => false)
-                .WithTaggedFlag("Data transmit in progress (TXACT)", 12)
-                .WithTaggedFlag("Data receive in progress (RXACT)", 13)
+                // a data command's transfer starts in the next synced state: report it active from the command on,
+                // or the HAL (SD_FindSCR on SDMMC v1) gives up before the data arrives
+                .WithFlag(12, FieldMode.Read, valueProviderCallback: _ => (dataPending && !dataDirectionFromCard.Value) || WriteDataLeft > 0, name: "Data transmit in progress (TXACT)")
+                .WithFlag(13, FieldMode.Read, valueProviderCallback: _ => (dataPending && dataDirectionFromCard.Value) || ReadDataBuffer.Count > 0, name: "Data receive in progress (RXACT)")
                 .WithFlag(14, out txFifoHE, FieldMode.Read, name: "Transmit FIFO half empty: at least 8 words can be written into the FIFO (TXFIFOHE)")
                 .WithFlag(15, out rxFifoHF, FieldMode.Read, name: "Receive FIFO half full: there are at least 8 words in the FIFO (RXFIFOHF)")
                 .WithFlag(16, out txFifoF, FieldMode.Read, name: "Transmit FIFO full (TXFIFOF)")
@@ -191,7 +193,7 @@ namespace Antmicro.Renode.Peripherals.SD
                 .WithTaggedFlag("Transmit FIFO empty (TXFIFOE)", 18)
                 .WithFlag(19, out rxFifoE, FieldMode.Read, name: "Receive FIFO empty (RXFIFOE)")
                 .WithTaggedFlag("Data available in transmit FIFO (TXDAVL)", 20)
-                .WithTaggedFlag("Data available in receive FIFO (RXDAVL)", 21)
+                .WithFlag(21, FieldMode.Read, valueProviderCallback: _ => ReadDataBuffer.Count > 0, name: "Data available in receive FIFO (RXDAVL)")
                 .WithTaggedFlag("SDIO interrupt received (SDIOT)", 22)
                 .WithTaggedFlag("Boot acknowledgment received (boot acknowledgment check fail) (ACKFAIL)", 23)
                 .WithTaggedFlag("Boot acknowledgment timeout (ACKTIMEOUT)", 24)
@@ -309,6 +311,11 @@ namespace Antmicro.Renode.Peripherals.SD
 
         protected ulong WriteDataLeft { get; private set; }
 
+        /// <summary>Called when a write transfer's data phase starts (the FIFO accepts WriteDataLeft bytes).</summary>
+        protected virtual void WriteStarted()
+        {
+        }
+
         protected virtual bool TxFifoFEnableable { get => false; }
 
         protected virtual bool RxFifoEEnableable { get => false; }
@@ -345,10 +352,12 @@ namespace Antmicro.Renode.Peripherals.SD
             txFifoHE.Value = true;
             txFifoF.Value = false;
             UpdateInterrupts();
+            WriteStarted();
         }
 
         private void ProcessDataCommand(SDCard sdCard, SDCardCommand command)
         {
+            dataPending = false;
             switch(command)
             {
             case SDCardCommand.ReadSingleBlock_CMD17:
@@ -389,6 +398,7 @@ namespace Antmicro.Renode.Peripherals.SD
             case SDCardCommand.WriteMultipleBlocks_CMD25:
             case (SDCardCommand)SDCardAppCommand.SendSDConfigurationRegister_ACMD51:
                 // Need to delay the data so that firmware never consumes all data before reading the response
+                dataPending = true;
                 Machine.LocalTimeSource.ExecuteInNearestSyncedState(_ => ProcessDataCommand(sdCard, command));
                 break;
             case SDCardCommand.SendCardIdentification_CMD2:
@@ -427,6 +437,7 @@ namespace Antmicro.Renode.Peripherals.SD
         {
             RegisteredPeripheral?.Reset();
             ReadDataBuffer.Clear();
+            dataPending = false;
             WriteDataLeft = 0;
             rxFifoE.Value = true;
             rxFifoHF.Value = false;
@@ -434,6 +445,8 @@ namespace Antmicro.Renode.Peripherals.SD
             txFifoHE.Value = false;
             UpdateInterrupts();
         }
+
+        private bool dataPending;
 
         private uint BlockSize { get => 1u << (byte)blockSizeField.Value; }
 

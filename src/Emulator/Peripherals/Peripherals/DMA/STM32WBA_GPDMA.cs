@@ -22,7 +22,8 @@ namespace Antmicro.Renode.Peripherals.DMA
         public STM32WBA55_GPDMA(IMachine machine, int numberOfChannels)
         {
             this.machine = machine;
-            engine = new DmaEngine(machine.GetSystemBus(this));
+            sysbus = machine.GetSystemBus(this);
+            engine = new DmaEngine(sysbus);
             channels = new Channel[numberOfChannels];
             var innerConnections = new Dictionary<int, IGPIO>();
 
@@ -50,6 +51,7 @@ namespace Antmicro.Renode.Peripherals.DMA
 
         public void Reset()
         {
+            Array.Clear(requestLevels, 0, requestLevels.Length);
             registers.Reset();
             foreach(var channel in channels)
             {
@@ -85,26 +87,37 @@ namespace Antmicro.Renode.Peripherals.DMA
             this.LogUnhandledWrite(offset, value);
         }
 
+        /// <summary>
+        /// Hardware DMA requests: input <c>n</c> is request <c>n</c> of the request table (the REQSEL value of a
+        /// channel, e.g. ADC1 = 0 on the STM32U5). A rising edge moves one beat on each enabled channel that selects
+        /// it; a request that is high when such a channel gets enabled starts it.
+        /// </summary>
         public void OnGPIO(int number, bool value)
         {
-            var channel = channels.ElementAtOrDefault(number);
-            if(channel == null)
+            if(number < 0 || number >= MaxRequests)
             {
-                this.Log(LogLevel.Warning, "Channel number {0} is out of range, must be in [0; {1}]", number, channels.Length - 1);
+                this.Log(LogLevel.Warning, "DMA request {0} is out of range, must be in [0; {1}]", number, MaxRequests - 1);
                 return;
             }
-
-            if(!value)
+            var rising = value && !requestLevels[number];
+            requestLevels[number] = value;
+            if(!rising)
             {
                 return;
             }
-
-            this.Log(LogLevel.Noisy, "DMA peripheral request on channel {0}", number);
-            if(channel.TryTriggerTransfer())
+            var served = false;
+            foreach(var channel in channels.Where(c => c.WaitsForHardware && c.RequestNumber == number))
             {
-                this.Log(LogLevel.Debug, "DMA peripheral request on channel {0} ignored", number);
+                channel.HardwareRequest();
+                served = true;
+            }
+            if(!served)
+            {
+                this.Log(LogLevel.Noisy, "DMA request {0}: no enabled channel selects it", number);
             }
         }
+
+        public bool IsRequestActive(int number) => number >= 0 && number < MaxRequests && requestLevels[number];
 
         public IReadOnlyDictionary<int, IGPIO> Connections { get; }
 
@@ -120,10 +133,14 @@ namespace Antmicro.Renode.Peripherals.DMA
 
         private readonly IMachine machine;
         private readonly DmaEngine engine;
+        private readonly IBusController sysbus;
         private readonly DoubleWordRegisterCollection registers;
         private readonly Channel[] channels;
 
         private const int ShiftBetweenChannels = 0x80;
+        private const int MaxRequests = 128;
+
+        private readonly bool[] requestLevels = new bool[MaxRequests];
 
         private class Channel
         {
@@ -202,7 +219,7 @@ namespace Antmicro.Renode.Peripherals.DMA
                 );
 
                 registersMap.Add((long)ChannelRegisters.ChannelStatus + (number * ShiftBetweenChannels), new DoubleWordRegister(parent)
-                    .WithTag("Idle (IDLEF)", 0, 1)
+                    .WithFlag(0, FieldMode.Read, valueProviderCallback: _ => !channelEnable.Value, name: "Idle (IDLEF)")
                     .WithReservedBits(1, 7)
                     .WithFlag(8, FieldMode.Read, name: "Transfer complete flag (TCF)",
                         valueProviderCallback: _ => TransferComplete)
@@ -225,14 +242,15 @@ namespace Antmicro.Renode.Peripherals.DMA
 
                 registersMap.Add((long)ChannelRegisters.ChannelControl + (number * ShiftBetweenChannels), new DoubleWordRegister(parent)
                     .WithFlag(0, out channelEnable,
-                        writeCallback: (_, val) =>
+                        writeCallback: (previous, val) =>
                         {
-                            if(val)
+                            if(val && !previous)
                             {
-                                DoTransfer();
+                                // a software-request channel runs its whole block (and linked list) at once and
+                                // disables itself; a hardware-request channel waits for its peripheral
+                                parent.machine.LocalTimeSource.ExecuteInNearestSyncedState(_ => Start());
                             }
-                        },
-                        valueProviderCallback: _ => false, name: "Enable (EN)")
+                        }, name: "Enable (EN)")
                       .WithFlag(1, out channelReset,
                         writeCallback: (_, val) =>
                         {
@@ -247,9 +265,12 @@ namespace Antmicro.Renode.Peripherals.DMA
                       .WithFlag(2, out channelSuspend,
                         writeCallback: (_, val) =>
                         {
-                            if(val)
+                            if(val && !CompletedSuspension)
                             {
-                                // TODO
+                                // transfers are atomic here: the suspension completes at once (the channel stays
+                                // enabled until RESET; clearing SUSP resumes it)
+                                CompletedSuspension = true;
+                                Update();
                             }
                         }, name: "SUSPEND (SUSP)")
                     .WithReservedBits(3, 5)
@@ -274,23 +295,23 @@ namespace Antmicro.Renode.Peripherals.DMA
                     .WithFlag(3, out sourceIncrementingBurst, name: "Source incrementing burst (SINC)")
                     .WithValueField(4, 5, out sourceBurstLength, name: "Source burst length (SBL_1)")  //TODO
                     .WithReservedBits(10, 1)
-                    .WithTag("Padding alignment mode (PAM)", 11, 2)
-                    .WithTag("Source byte exchange (SBX)", 13, 1)
+                    .WithValueField(11, 2, out paddingAlignmentMode, name: "Padding alignment mode (PAM)")
+                    .WithFlag(13, out sourceByteExchange, name: "Source byte exchange (SBX)")
                     .WithTag("Source allocated port (SAP)", 14, 1)
                     .WithTag("Security attribute source (SSEC)", 15, 1)
                     .WithEnumField(16, 2, out destinationDataWith, name: "Binary logarithm destination data with (DDW_LOG2)")
                     .WithReservedBits(18, 1)
                     .WithFlag(19, out destinationIncrementingBurst, name: "Destination incrementing burst (DINC)")
                     .WithValueField(20, 6, out destinationBurstLength, name: "Destination burst length (DBL_1)")   //TODO
-                    .WithTag("Destination byte exchange (DBX)", 26, 1)
-                    .WithTag("Destination half-word exchange (DHX)", 27, 1)
+                    .WithFlag(26, out destinationByteExchange, name: "Destination byte exchange (DBX)")
+                    .WithFlag(27, out destinationHalfWordExchange, name: "Destination half-word exchange (DHX)")
                     .WithReservedBits(28, 2)
                     .WithTag("Destination allocated port (DAP)", 30, 1)
                     .WithTag("Security attribute destination (DSEC)", 31, 1));
 
                 registersMap.Add((long)ChannelRegisters.ChannelTransfer2 + (number * ShiftBetweenChannels), new DoubleWordRegister(parent)
-                    .WithEnumField(0, 5, out hardwareRequestSelection, name: "Hardware request selection (REQSEL)")
-                    .WithReservedBits(6, 3)
+                    .WithValueField(0, 7, out hardwareRequestSelection, name: "Hardware request selection (REQSEL)")
+                    .WithReservedBits(7, 2)
                     .WithFlag(9, out softwareRequest, name: "Software request (SWREQ)")
                     .WithTag("Destination hardware request (DREQ)", 10, 1)
                     .WithFlag(11, out blockHardwareRequest, name: "Block hardware request (BREQ)") //TODO: implement block/burst transfer
@@ -330,7 +351,9 @@ namespace Antmicro.Renode.Peripherals.DMA
                     GPDMA_CxLLR*/
                     .WithValueField(2, 14, out lowSignificantAddress, name: "Low-significant address (LA)")
                     .WithFlag(16, out updateLLRfromMemory, name: "Update CxLLR register from memory (ULL)")
-                    .WithReservedBits(17, 10)
+                    .WithReservedBits(17, 8)
+                    .WithFlag(25, out updateBR2fromMemory, name: "Update CxBR2 register from memory (UB2, 2D channels)")
+                    .WithFlag(26, out updateTR3fromMemory, name: "Update CxTR3 register from memory (UT3, 2D channels)")
                     .WithFlag(27, out updateDARfromMemory, name: "Update CxDAR register from memory (UDA)")
                     .WithFlag(28, out updateSARfromMemory, name: "Update CxSAR register from memory (USA)")
                     .WithFlag(29, out updateBR1fromMemory, name: "Update CxBR1 register from memory (UB1)")
@@ -355,17 +378,6 @@ namespace Antmicro.Renode.Peripherals.DMA
                 registers.Reset();
                 TransferComplete = false;
                 HalfTransfer = false;
-            }
-
-            public bool TryTriggerTransfer()
-            {
-                if(!Enabled || monitoredFIFOlevel.Value == 0)
-                {
-                    return false;
-                }
-                DoTransfer();
-                Update();
-                return true;
             }
 
             public bool GlobalInterrupt => HalfTransfer || TransferComplete || DataTransferError || UpdateLinkTransferError || UserSettingError || CompletedSuspension || TriggerOverrun;
@@ -414,31 +426,255 @@ namespace Antmicro.Renode.Peripherals.DMA
                 parent.Log(LogLevel.Noisy, "Update of channel {0} triggered. Interrupt set: {1}", channelNumber, result);
             }
 
+            /// <summary>A hardware request of the peripheral this channel selects (REQSEL): one beat, or the whole
+            /// block with BREQ.</summary>
+            public void HardwareRequest()
+            {
+                if(!channelEnable.Value || softwareRequest.Value)
+                {
+                    return;
+                }
+                bool blockDone;
+                do
+                {
+                    blockDone = TransferBeat();
+                }
+                while(!blockDone && blockHardwareRequest.Value);
+                if(blockDone && !LoadNextLinkedListItem())
+                {
+                    channelEnable.Value = false;
+                }
+                Update();
+            }
+
+            public int RequestNumber => (int)hardwareRequestSelection.Value;
+
+            public bool WaitsForHardware => channelEnable.Value && !softwareRequest.Value && !channelSuspend.Value;
+
+            private void Start()
+            {
+                packed = 0;
+                packedBytes = 0;
+                // enabled with an empty block and a link (how the HAL starts a linked list): the first item is loaded
+                // before anything else, and it decides between software and hardware requests
+                if(blockNumberDataBytesFromSource.Value == 0 && !LoadNextLinkedListItem())
+                {
+                    channelEnable.Value = false;
+                    Update();
+                    return;
+                }
+                if(softwareRequest.Value)
+                {
+                    DoTransfer();
+                    channelEnable.Value = false;
+                }
+                else if(parent.IsRequestActive(RequestNumber))
+                {
+                    // the request was already raised before the channel was enabled
+                    HardwareRequest();
+                }
+                Update();
+            }
+
             private void DoTransfer()
             {
-                //TODO: implement linked list mode
-                //TODO: implement to copy whole block if source = destination = memory
-
-                //get the size of a data unit (data beat) to copy
-                var toCopy = Math.Max((uint)SizeToType(sourceDataWidth.Value), (uint)SizeToType(destinationDataWith.Value));
-
-                while(blockNumberDataBytesFromSource.Value > 0)
+                // linked-list mode: after each block the next linked-list item (LLI) is loaded from memory and its
+                // block runs, until an LLR without update bits and link address ends the list
+                var items = 0;
+                do
                 {
-                    // BNDT counts bytes: one data beat moves toCopy of them
-                    var beat = (uint)Math.Min(toCopy, blockNumberDataBytesFromSource.Value);
-                    var response = IssueCopy(currentSourceAddress, currentDestinationAddress, beat,
-                        sourceIncrementingBurst.Value, destinationIncrementingBurst.Value, sourceDataWidth.Value,
-                        destinationDataWith.Value);
+                    TransferBlock();
+                    if(++items > MaxLinkedListItems)
+                    {
+                        // a circular list of memory-to-memory blocks never ends on the real chip either
+                        parent.Log(LogLevel.Warning, "Channel {0}: stopping a linked list after {1} items", channelNumber, MaxLinkedListItems);
+                        break;
+                    }
+                }
+                while(LoadNextLinkedListItem());
+            }
 
-                    sourceAddress.Value = response.ReadAddress.Value;
-                    currentSourceAddress = response.ReadAddress.Value;
-                    destinationAddress.Value = response.WriteAddress.Value;
-                    currentDestinationAddress = response.WriteAddress.Value;
+            private bool LoadNextLinkedListItem()
+            {
+                // the item holds TR1, TR2, BR1, SAR, DAR, then on the 2D channels TR3 and BR2 (UT3, UB2), then LLR
+                var updates = new[] { updateTR1fromMemory.Value, updateTR2fromMemory.Value, updateBR1fromMemory.Value,
+                    updateSARfromMemory.Value, updateDARfromMemory.Value, updateTR3fromMemory.Value, updateBR2fromMemory.Value,
+                    updateLLRfromMemory.Value };
+                if(!updates.Any(x => x) && lowSignificantAddress.Value == 0)
+                {
+                    return false;
+                }
+                var address = ((ulong)linkedListBaseAddress.Value << 16) | ((ulong)lowSignificantAddress.Value << 2);
+                var targets = new ChannelRegisters?[] { ChannelRegisters.ChannelTransfer1, ChannelRegisters.ChannelTransfer2, ChannelRegisters.ChannelBlock1,
+                    ChannelRegisters.ChannelSourceAddress, ChannelRegisters.ChannelDestinationAddress, null, null,
+                    ChannelRegisters.ChannelLinkedListAddress };
+                if(!updateBR1fromMemory.Value)
+                {
+                    // without UB1 the block size is reloaded with its programmed value
+                    blockNumberDataBytesFromSource.Value = originalBlockNumberDataBytesFromSource;
+                }
+                if(!updateLLRfromMemory.Value)
+                {
+                    // the item loaded now is the last one
+                    registers.Write((long)ChannelRegisters.ChannelLinkedListAddress + channelNumber * ShiftBetweenChannels, 0);
+                }
+                for(var i = 0; i < targets.Length; i++)
+                {
+                    if(!updates[i])
+                    {
+                        continue;
+                    }
+                    var value = parent.sysbus.ReadDoubleWord(address, parent);
+                    address += 4;
+                    if(targets[i].HasValue)
+                    {
+                        // TR3/BR2 (2D addressing offsets, repeat counts) are read but not modelled
+                        registers.Write((long)targets[i].Value + channelNumber * ShiftBetweenChannels, value);
+                    }
+                }
+                parent.Log(LogLevel.Noisy, "Channel {0}: loaded the next linked-list item", channelNumber);
+                return blockNumberDataBytesFromSource.Value > 0;
+            }
 
-                    blockNumberDataBytesFromSource.Value -= beat;
-                    HalfTransfer = blockNumberDataBytesFromSource.Value <= originalBlockNumberDataBytesFromSource / 2;
-                    TransferComplete = blockNumberDataBytesFromSource.Value == 0;
+            private void TransferBlock()
+            {
+                // BNDT counts source bytes. Each source beat (SDW) goes through the data handling of CxTR1:
+                // SBX, then padding/truncation/packing by PAM when SDW != DDW, then DBX/DHX on the destination beat.
+                while(!TransferBeat())
+                {
+                }
+            }
+
+            /// <summary>Moves one source beat; returns true when it finished the block.</summary>
+            private bool TransferBeat()
+            {
+                var sourceWidth = 1 << (int)sourceDataWidth.Value;
+                var destinationWidth = 1 << (int)destinationDataWith.Value;
+                if(blockNumberDataBytesFromSource.Value > 0)
+                {
+                    var beat = (int)Math.Min((ulong)sourceWidth, blockNumberDataBytesFromSource.Value);
+                    var data = ReadBeat(currentSourceAddress, beat);
+                    if(sourceIncrementingBurst.Value)
+                    {
+                        currentSourceAddress += (ulong)beat;
+                    }
+                    if(sourceByteExchange.Value && sourceWidth == 4)
+                    {
+                        data = (data & 0xFF0000FF) | ((data & 0x0000FF00) << 8) | ((data & 0x00FF0000) >> 8);
+                    }
+
+                    if(sourceWidth == destinationWidth)
+                    {
+                        WriteBeat(data, destinationWidth);
+                    }
+                    else if(sourceWidth < destinationWidth)
+                    {
+                        if(paddingAlignmentMode.Value >= 2)
+                        {
+                            // packing: source beats fill the destination beat from its least significant byte
+                            packed |= data << (8 * packedBytes);
+                            packedBytes += sourceWidth;
+                            if(packedBytes >= destinationWidth)
+                            {
+                                WriteBeat(packed, destinationWidth);
+                                packed = 0;
+                                packedBytes = 0;
+                            }
+                        }
+                        else if(paddingAlignmentMode.Value == 1)
+                        {
+                            // right-aligned, sign-extended
+                            var shift = 64 - 8 * sourceWidth;
+                            WriteBeat((ulong)(((long)(data << shift)) >> shift), destinationWidth);
+                        }
+                        else
+                        {
+                            // right-aligned, zero-padded
+                            WriteBeat(data, destinationWidth);
+                        }
+                    }
+                    else
+                    {
+                        if(paddingAlignmentMode.Value >= 2)
+                        {
+                            // unpacking: the source beat goes out least significant part first
+                            for(var i = 0; i < sourceWidth / destinationWidth; i++)
+                            {
+                                WriteBeat(data >> (8 * destinationWidth * i), destinationWidth);
+                            }
+                        }
+                        else if(paddingAlignmentMode.Value == 1)
+                        {
+                            // left-aligned, right-truncated: keep the most significant part
+                            WriteBeat(data >> (8 * (sourceWidth - destinationWidth)), destinationWidth);
+                        }
+                        else
+                        {
+                            // right-aligned, left-truncated: keep the least significant part
+                            WriteBeat(data, destinationWidth);
+                        }
+                    }
+
+                    sourceAddress.Value = currentSourceAddress;
+                    destinationAddress.Value = currentDestinationAddress;
+                    blockNumberDataBytesFromSource.Value -= (ulong)beat;
+                    HalfTransfer |= blockNumberDataBytesFromSource.Value <= originalBlockNumberDataBytesFromSource / 2
+                        && blockNumberDataBytesFromSource.Value + (ulong)beat > originalBlockNumberDataBytesFromSource / 2;
+                    TransferComplete |= blockNumberDataBytesFromSource.Value == 0;
                     Update();
+                }
+                if(blockNumberDataBytesFromSource.Value > 0)
+                {
+                    return false;
+                }
+                if(packedBytes > 0)
+                {
+                    WriteBeat(packed, destinationWidth);
+                    packed = 0;
+                    packedBytes = 0;
+                }
+                return true;
+            }
+
+            private ulong ReadBeat(ulong address, int width)
+            {
+                switch(width)
+                {
+                case 1:
+                    return parent.sysbus.ReadByte(address, parent);
+                case 2:
+                    return parent.sysbus.ReadWord(address, parent);
+                default:
+                    return parent.sysbus.ReadDoubleWord(address, parent);
+                }
+            }
+
+            private void WriteBeat(ulong data, int width)
+            {
+                if(width >= 2 && destinationByteExchange.Value)
+                {
+                    // exchange the bytes of each destination half-word
+                    data = ((data & 0x00FF00FF) << 8) | ((data & 0xFF00FF00) >> 8);
+                }
+                if(width == 4 && destinationHalfWordExchange.Value)
+                {
+                    data = ((data & 0xFFFF) << 16) | ((data >> 16) & 0xFFFF);
+                }
+                switch(width)
+                {
+                case 1:
+                    parent.sysbus.WriteByte(currentDestinationAddress, (byte)data, parent);
+                    break;
+                case 2:
+                    parent.sysbus.WriteWord(currentDestinationAddress, (ushort)data, parent);
+                    break;
+                default:
+                    parent.sysbus.WriteDoubleWord(currentDestinationAddress, (uint)data, parent);
+                    break;
+                }
+                if(destinationIncrementingBurst.Value)
+                {
+                    currentDestinationAddress += (ulong)width;
                 }
             }
 
@@ -472,6 +708,11 @@ namespace Antmicro.Renode.Peripherals.DMA
                 }
             }
 
+            private const int MaxLinkedListItems = 4096;
+
+            private ulong packed;
+            private int packedBytes;
+
             private ulong currentSourceAddress;
             private ulong currentDestinationAddress;
             private ulong originalBlockNumberDataBytesFromSource;
@@ -498,9 +739,13 @@ namespace Antmicro.Renode.Peripherals.DMA
             private readonly IFlagRegisterField destinationIncrementingBurst;
             private readonly IValueRegisterField sourceBurstLength;
             private readonly IValueRegisterField destinationBurstLength;
+            private readonly IValueRegisterField paddingAlignmentMode;
+            private readonly IFlagRegisterField sourceByteExchange;
+            private readonly IFlagRegisterField destinationByteExchange;
+            private readonly IFlagRegisterField destinationHalfWordExchange;
             private readonly IEnumRegisterField<TransferSize> sourceDataWidth;
             private readonly IEnumRegisterField<TransferSize> destinationDataWith;
-            private readonly IEnumRegisterField<HardwareRequestSelection> hardwareRequestSelection;
+            private readonly IValueRegisterField hardwareRequestSelection;
             private readonly IFlagRegisterField softwareRequest;
             private readonly IFlagRegisterField blockHardwareRequest;
             private readonly IEnumRegisterField<TriggerEventInputSelection> triggerEventInputSelection;
@@ -514,6 +759,8 @@ namespace Antmicro.Renode.Peripherals.DMA
             private readonly IValueRegisterField lowSignificantAddress;
             private readonly IFlagRegisterField updateLLRfromMemory;
             private readonly IFlagRegisterField updateDARfromMemory;
+            private readonly IFlagRegisterField updateBR2fromMemory;
+            private readonly IFlagRegisterField updateTR3fromMemory;
             private readonly IFlagRegisterField updateSARfromMemory;
             private readonly IFlagRegisterField updateBR1fromMemory;
             private readonly IFlagRegisterField updateTR2fromMemory;

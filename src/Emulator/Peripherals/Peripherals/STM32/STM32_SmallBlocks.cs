@@ -61,6 +61,7 @@ namespace Antmicro.Renode.Peripherals.STM32
                 if(enabled && Counter() > (cfr & 0x7F))
                 {
                     this.Log(LogLevel.Info, "Refresh outside the window: reset");
+                    STM32_ResetCause.Record(machine, STM32_ResetCause.Cause.WindowWatchdog);
                     machine.RequestReset();
                     return;
                 }
@@ -168,6 +169,7 @@ namespace Antmicro.Renode.Peripherals.STM32
                     if(t == token)
                     {
                         this.Log(LogLevel.Info, "Counter passed 0x3F: reset");
+                        STM32_ResetCause.Record(machine, STM32_ResetCause.Cause.WindowWatchdog);
                         machine.RequestReset();
                     }
                 });

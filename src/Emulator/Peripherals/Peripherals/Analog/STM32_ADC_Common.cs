@@ -168,7 +168,11 @@ namespace Antmicro.Renode.Peripherals.Analog
 
         public long Size => 0x400;
 
+        [DefaultInterrupt]
         public GPIO IRQ { get; }
+
+        /// <summary>DMA request, pulsed once per converted data when no <c>dmaPeripheral</c> is given.</summary>
+        public GPIO DmaRequest { get; } = new GPIO();
 
         public int ADCChannelCount { get; }
 
@@ -233,6 +237,11 @@ namespace Antmicro.Renode.Peripherals.Analog
                 SampleNextChannel();
                 return;
             }
+            if(!sequenceInProgress && waitFlag.Value && endOfConversionFlag.Value)
+            {
+                // auto-wait (WAIT): no new conversion until the previous data has been read
+                return;
+            }
             if(sequenceInProgress)
             {
                 if(waitFlag.Value)
@@ -272,6 +281,11 @@ namespace Antmicro.Renode.Peripherals.Analog
             if(dma != null)
             {
                 dma.RequestTransfer(dmaChannel);
+            }
+            else if(DmaRequest.IsConnected)
+            {
+                // a request line for DMA controllers that route requests themselves (e.g. the GPDMA's REQSEL)
+                DmaRequest.Blink();
             }
             else
             {

@@ -16,6 +16,7 @@ namespace Antmicro.Renode.Peripherals.SD
             DMAReceive = new GPIO();
         }
 
+        /// <summary>The SDMMC DMA request: pulses once per word to read from or write to the FIFO.</summary>
         public GPIO DMAReceive { get; }
 
         public long Size => 0x400;
@@ -57,7 +58,23 @@ namespace Antmicro.Renode.Peripherals.SD
                 return;
             }
             /* DMA reads data from FIFO in bursts of 4 bytes when this pin blinks */
-            for(int i = 0; i < ReadDataBuffer.Count / DmaReadChunk; i++)
+            // the DMA may drain the FIFO during each request, so count the requests up front
+            var requests = (ReadDataBuffer.Count + DmaReadChunk - 1) / DmaReadChunk;
+            for(int i = 0; i < requests && ReadDataBuffer.Count > 0; i++)
+            {
+                DMAReceive.Blink();
+            }
+        }
+
+        protected override void WriteStarted()
+        {
+            if(!dmaEnabled.Value)
+            {
+                return;
+            }
+            // the same request paces memory-to-SDMMC transfers: one word into the FIFO per request
+            var words = (WriteDataLeft + 3) / 4;
+            for(ulong i = 0; i < words && WriteDataLeft > 0; i++)
             {
                 DMAReceive.Blink();
             }

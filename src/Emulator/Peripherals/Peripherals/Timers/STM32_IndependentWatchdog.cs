@@ -137,6 +137,7 @@ namespace Antmicro.Renode.Peripherals.Timers
         private void TimerLimitReachedCallback()
         {
             this.Log(LogLevel.Warning, "Watchdog reset triggered!");
+            STM32.STM32_ResetCause.Record(machine, STM32.STM32_ResetCause.Cause.IndependentWatchdog);
             machine.RequestReset();
         }
 

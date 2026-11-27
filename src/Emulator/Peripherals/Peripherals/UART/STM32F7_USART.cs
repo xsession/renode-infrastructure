@@ -40,6 +40,7 @@ namespace Antmicro.Renode.Peripherals.UART
             receiverTimeoutCancellationTokenSrc?.Cancel();
             ReceiveDmaRequest.Unset();
             TransmitDmaRequest.Unset();
+            transmitPending = false;
         }
 
         public override void WriteChar(byte value)
@@ -119,7 +120,8 @@ namespace Antmicro.Renode.Peripherals.UART
 
         public GPIO ReceiveDmaRequest { get; }
 
-        /// <summary>Transmit DMA request (CR3.DMAT): pulses whenever TDR is empty, one character time apart.</summary>
+        /// <summary>Transmit DMA request (CR3.DMAT): high while TDR is empty, low from a TDR write until the character
+        /// has gone.</summary>
         public GPIO TransmitDmaRequest { get; }
 
         public long Size => 0x400;
@@ -162,7 +164,13 @@ namespace Antmicro.Renode.Peripherals.UART
 
         protected override void CharWritten()
         {
+            if(wakeupFromStopEnabled.Value)
+            {
+                // wake-up from Stop on the incoming frame (WUS: address match, start bit or RXNE all fire here)
+                wakeupFlag.Value = true;
+            }
             BufferState = BufferState.Ready;
+            UpdateInterrupt();
             if(receiverTimeoutOccurred != null && receiverTimeoutInterruptEnable.Value)
             {
                 // We just got a character - cancel the previous action
@@ -190,7 +198,7 @@ namespace Antmicro.Renode.Peripherals.UART
         {
             var cr1 = Registers.ControlRegister1.Define(RegistersCollection)
                 .WithFlag(0, out enabled, name: "UE")
-                .WithTaggedFlag("UESM", 1)
+                .WithFlag(1, out wakeupFromStopEnabled, name: "UESM")
                 .WithFlag(2, out receiveEnabled, name: "RE")
                 .WithFlag(3, out transmitEnabled, writeCallback: (_, value) =>
                 {
@@ -213,7 +221,10 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithTag("DEDT", 16, 5)
                 .WithTag("DEAT", 21, 5)
                 .WithTaggedFlag("M1", 28)
-                .WithReservedBits(29, 3)
+                // FIFO mode of the USARTs with an 8-character FIFO (G0/G4/H7/L4+/U5/WB...); reserved elsewhere
+                .WithFlag(29, out fifoEnabled, name: "FIFOEN")
+                .WithTaggedFlag("TXFEIE", 30)
+                .WithFlag(31, out receiveFifoFullInterruptEnabled, name: "RXFFIE")
                 .WithWriteCallback((_, __) =>
                 {
                     // Register callbacks are called after field callbacks,
@@ -243,10 +254,7 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithFlag(6, out receiveDmaEnabled, name: "DMAR")
                 .WithFlag(7, out transmitDmaEnabled, writeCallback: (_, val) =>
                 {
-                    if(val && transmitDataRegisterEmpty.Value)
-                    {
-                        TransmitDmaRequest.Blink();
-                    }
+                    TransmitDmaRequest.Set(val && transmitDataRegisterEmpty.Value);
                 }, name: "DMAT")
                 .WithTaggedFlag("RTSE", 8)
                 .WithTaggedFlag("CTSE", 9)
@@ -256,10 +264,12 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithTaggedFlag("DEM", 14)
                 .WithTaggedFlag("DEP", 15)
                 .WithReservedBits(16, 1)
-                .WithTag("WUS", 20, 2)
-                .WithTaggedFlag("WUFIE", 22)
-                .WithTaggedFlag("UCESM", 23)
-                .WithReservedBits(25, 7);
+                .WithValueField(20, 2, name: "WUS")
+                .WithFlag(22, out wakeupInterruptEnabled, writeCallback: (_, __) => UpdateInterrupt(), name: "WUFIE")
+                .WithTaggedFlag("UCESM/TXFTIE", 23)
+                .WithValueField(25, 3, out receiveFifoThreshold, writeCallback: (_, __) => UpdateInterrupt(), name: "RXFTCFG")
+                .WithFlag(28, out receiveFifoThresholdInterruptEnabled, writeCallback: (_, __) => UpdateInterrupt(), name: "RXFTIE")
+                .WithValueField(29, 3, name: "TXFTCFG");
 
             Registers.BaudRate.Define(RegistersCollection)
                 .WithValueField(0, lowPowerMode ? 20 : 16, out baudRateDivisor, changeCallback: (oldVal, newVal) =>
@@ -291,6 +301,7 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithReservedBits(6, 26);
 
             var isr = Registers.InterruptAndStatus.Define(RegistersCollection, lowPowerMode ? 0xC0u : 0x200000C0u)
+                .WithReadCallback((_, __) => CompleteOverdueTransmission())
                 .WithTaggedFlag("PE", 0)
                 .WithTaggedFlag("FE", 1)
                 .WithTaggedFlag("NF", 2)
@@ -306,11 +317,15 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithTaggedFlag("CMF", 17)
                 .WithTaggedFlag("SBKF", 18)
                 .WithTaggedFlag("RWU", 19)
-                .WithTaggedFlag("WUF", 20)
+                .WithFlag(20, out wakeupFlag, FieldMode.Read, name: "WUF")
                 .WithFlag(21, FieldMode.Read, name: "TEACK", valueProviderCallback: _ => transmitEnabled.Value)
                 .WithFlag(22, FieldMode.Read, name: "REACK", valueProviderCallback: _ => receiveEnabled.Value)
-                .WithReservedBits(23, 2)
-                .WithReservedBits(26, 6);
+                // FIFO mode: the transmit FIFO always drains at once (TXFE, TXFT); RXFF/RXFT follow the receive queue
+                .WithFlag(23, FieldMode.Read, valueProviderCallback: _ => fifoEnabled.Value, name: "TXFE")
+                .WithFlag(24, FieldMode.Read, valueProviderCallback: _ => ReceiveFifoFull, name: "RXFF")
+                .WithFlag(26, FieldMode.Read, valueProviderCallback: _ => ReceiveFifoThresholdReached, name: "RXFT")
+                .WithFlag(27, FieldMode.Read, valueProviderCallback: _ => fifoEnabled.Value, name: "TXFT")
+                .WithReservedBits(28, 4);
 
             var icr = Registers.InterruptFlagClear.Define(RegistersCollection)
                 .WithTaggedFlag("PECF", 0)
@@ -328,7 +343,14 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithReservedBits(13, 4)
                 .WithTaggedFlag("CMCF", 17)
                 .WithReservedBits(18, 2)
-                .WithTaggedFlag("WUCF", 20)
+                .WithFlag(20, FieldMode.WriteOneToClear, writeCallback: (_, val) =>
+                {
+                    if(val)
+                    {
+                        wakeupFlag.Value = false;
+                        UpdateInterrupt();
+                    }
+                }, name: "WUCF")
                 .WithReservedBits(21, 11)
                 .WithWriteCallback((_, __) => UpdateInterrupt());
 
@@ -453,23 +475,21 @@ namespace Antmicro.Renode.Peripherals.UART
             if(transmitEnabled.Value && enabled.Value)
             {
                 transmitDataRegisterEmpty.Value = false;
+                TransmitDmaRequest.Unset();
                 transferComplete.Value = false;
                 UpdateInterrupt();
                 base.TransmitCharacter((byte)value);
                 // Delay marking the transmission as done for 8 bit times
                 var delay_amount = DisableTransmissionCompleteDelay ? TimeInterval.Empty : this.GetActualTransmissionDuration(8);
                 var before_delay = machine.ElapsedVirtualTime;
+                var sequence = ++transmitSequence;
+                transmitDoneAt = before_delay.TimeElapsed + delay_amount;
+                transmitPending = true;
                 Machine.ScheduleAction(delay_amount, (_) =>
                 {
                     var after_delay = machine.ElapsedVirtualTime;
                     this.DebugLog("Data transmission of 0x{2:X} done. Started {0}, ended {1}", before_delay.TimeElapsed, after_delay.TimeElapsed, value);
-                    transmitDataRegisterEmpty.Value = true;
-                    transferComplete.Value = true;
-                    UpdateInterrupt();
-                    if(transmitDmaEnabled.Value)
-                    {
-                        TransmitDmaRequest.Blink();
-                    }
+                    CompleteTransmission(sequence);
                 });
             }
             else
@@ -478,18 +498,61 @@ namespace Antmicro.Renode.Peripherals.UART
             }
         }
 
+        private void CompleteTransmission(ulong sequence)
+        {
+            if(!transmitPending || sequence != transmitSequence)
+            {
+                return;
+            }
+            transmitPending = false;
+            transmitDataRegisterEmpty.Value = true;
+            transferComplete.Value = true;
+            UpdateInterrupt();
+            // the DMA request is a level: TDR empty while DMAT is set
+            TransmitDmaRequest.Set(transmitDmaEnabled.Value);
+        }
+
+        // The scheduled completion of a character can be lost (seen with two machines on a UART hub): a status read
+        // after the character's end time completes it as well.
+        private void CompleteOverdueTransmission()
+        {
+            if(transmitPending && machine.ElapsedVirtualTime.TimeElapsed >= transmitDoneAt)
+            {
+                CompleteTransmission(transmitSequence);
+            }
+        }
+
+        private ulong transmitSequence;
+        private bool transmitPending;
+        private TimeInterval transmitDoneAt;
+
+        private const int FifoDepth = 8;
+
         private uint HandleReceiveData()
         {
             if(!TryGetCharacter(out var result))
             {
                 this.Log(LogLevel.Warning, "No characters in queue.");
             }
+            if(fifoEnabled.Value)
+            {
+                // RXFT/RXFF drop as the FIFO is read
+                UpdateInterrupt();
+            }
             return result;
         }
 
+        private bool ReceiveFifoFull => fifoEnabled.Value && Count >= FifoDepth;
+
+        // RXFTCFG: 1/8, 1/4, 1/2, 3/4, 7/8 or all of the 8-character FIFO
+        private bool ReceiveFifoThresholdReached => fifoEnabled.Value
+            && Count >= new[] { 1, 2, 4, 6, 7, 8, 8, 8 }[receiveFifoThreshold.Value];
+
         private void UpdateInterrupt()
         {
-            var transmitRegisterEmptyInterrupt = transmitRegisterEmptyInterruptEnabled.Value; // we assume that transmit register is always empty
+            // TXE is cleared by a TDR write and set again when the character has moved on (at once with
+            // DisableTransmissionCompleteDelay); an interrupt on TXEIE alone would fire while TDR is still full
+            var transmitRegisterEmptyInterrupt = transmitRegisterEmptyInterruptEnabled.Value && transmitDataRegisterEmpty.Value;
             var transferCompleteInterrupt = transferComplete.Value && transferCompleteInterruptEnabled.Value;
             var readRegisterNotEmptyInterrupt = Count != 0 && readRegisterNotEmptyInterruptEnabled.Value;
 
@@ -499,7 +562,10 @@ namespace Antmicro.Renode.Peripherals.UART
             var linBreakDetectedInterrupt = (linBreakOccurred?.Value ?? false) && linBreakInterruptEnable.Value;
             var overrunOccuredInterrupt = overrunOccured.Value && (errorInterruptEnable.Value || readRegisterNotEmptyInterruptEnabled.Value);
 
-            IRQ.Set(transmitRegisterEmptyInterrupt || transferCompleteInterrupt || readRegisterNotEmptyInterrupt || receiverTimeoutInterrupt || linBreakDetectedInterrupt || overrunOccuredInterrupt);
+            var wakeupInterrupt = (wakeupFlag?.Value ?? false) && (wakeupInterruptEnabled?.Value ?? false);
+            var fifoInterrupt = (ReceiveFifoThresholdReached && receiveFifoThresholdInterruptEnabled.Value)
+                || (ReceiveFifoFull && receiveFifoFullInterruptEnabled.Value);
+            IRQ.Set(transmitRegisterEmptyInterrupt || transferCompleteInterrupt || readRegisterNotEmptyInterrupt || receiverTimeoutInterrupt || linBreakDetectedInterrupt || overrunOccuredInterrupt || wakeupInterrupt || fifoInterrupt);
         }
 
         private void ReportRxTimeout(CancellationToken ct)
@@ -669,6 +735,13 @@ namespace Antmicro.Renode.Peripherals.UART
         private IFlagRegisterField receiveEnabled;
         private IFlagRegisterField receiveDmaEnabled;
         private IFlagRegisterField transmitDmaEnabled;
+        private IFlagRegisterField wakeupFromStopEnabled;
+        private IFlagRegisterField wakeupInterruptEnabled;
+        private IFlagRegisterField wakeupFlag;
+        private IFlagRegisterField fifoEnabled;
+        private IFlagRegisterField receiveFifoFullInterruptEnabled;
+        private IFlagRegisterField receiveFifoThresholdInterruptEnabled;
+        private IValueRegisterField receiveFifoThreshold;
         private IFlagRegisterField enabled;
         private IValueRegisterField baudRateDivisor;
         private IValueRegisterField stopBits;

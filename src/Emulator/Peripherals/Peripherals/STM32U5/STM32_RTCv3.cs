@@ -23,7 +23,7 @@ namespace Antmicro.Renode.Peripherals.STM32
     /// The calendar runs from the virtual time; WPR, CALR, SHIFTR, the time stamp registers and the
     /// security/privilege configuration are kept.
     /// </summary>
-    public class STM32_RTCv3 : BasicDoubleWordPeripheral, IKnownSize
+    public class STM32_RTCv3 : BasicDoubleWordPeripheral, IKnownSize, IGPIOReceiver
     {
         public STM32_RTCv3(IMachine machine, long clockFrequency = 32768) : base(machine)
         {
@@ -48,6 +48,30 @@ namespace Antmicro.Renode.Peripherals.STM32
         }
 
         public long Size => 0x400;
+
+        /// <summary>Input 0 is the RTC_TS pin: an edge of the TSEDGE polarity with TSE set latches the calendar into
+        /// TSTR/TSDR/TSSSR and sets TSF (TSOVF when TSF was still set).</summary>
+        public void OnGPIO(int number, bool value)
+        {
+            if(number != 0 || value == timestampLevel)
+            {
+                return;
+            }
+            timestampLevel = value;
+            if(!timestampEnable.Value || value == timestampFallingEdge.Value)
+            {
+                return;
+            }
+            if((status.Value & 8) != 0)
+            {
+                status.Value |= 0x10;
+            }
+            timestampTime = TimeRegister();
+            timestampDate = DateRegister() & 0xFFFF; // TSDR has no year
+            timestampSubSecond = SubSeconds();
+            status.Value |= 8;
+            Update();
+        }
 
         public long ClockFrequency { get; set; }
 
@@ -291,7 +315,7 @@ namespace Antmicro.Renode.Peripherals.STM32
                 .WithValueField(16, 16, name: "WUTOCLR");
             Registers.Control.Define(this)
                 .WithValueField(0, 3, out wakeupClock, name: "WUCKSEL")
-                .WithFlag(3, name: "TSEDGE")
+                .WithFlag(3, out timestampFallingEdge, name: "TSEDGE")
                 .WithFlag(4, name: "REFCKON")
                 .WithFlag(5, name: "BYPSHAD")
                 .WithFlag(6, out format12h, name: "FMT")
@@ -299,7 +323,7 @@ namespace Antmicro.Renode.Peripherals.STM32
                 .WithFlag(8, out alarmAEnable, name: "ALRAE")
                 .WithFlag(9, out alarmBEnable, name: "ALRBE")
                 .WithFlag(10, out wakeupEnable, writeCallback: (_, __) => ScheduleWakeup(), name: "WUTE")
-                .WithFlag(11, name: "TSE")
+                .WithFlag(11, out timestampEnable, name: "TSE")
                 .WithFlag(12, out alarmAInterrupt, name: "ALRAIE")
                 .WithFlag(13, out alarmBInterrupt, name: "ALRBIE")
                 .WithFlag(14, out wakeupInterrupt, name: "WUTIE")
@@ -311,9 +335,9 @@ namespace Antmicro.Renode.Peripherals.STM32
             Registers.WriteProtection.Define(this).WithValueField(0, 8, FieldMode.Write, name: "KEY").WithReservedBits(8, 24);
             Registers.Calibration.Define(this).WithValueField(0, 32, name: "CALR");
             Registers.Shift.Define(this).WithValueField(0, 32, FieldMode.Write, name: "SHIFTR");
-            Registers.TimestampTime.Define(this).WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => 0, name: "TSTR");
-            Registers.TimestampDate.Define(this).WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => 0, name: "TSDR");
-            Registers.TimestampSubSecond.Define(this).WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => 0, name: "TSSSR");
+            Registers.TimestampTime.Define(this).WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => timestampTime, name: "TSTR");
+            Registers.TimestampDate.Define(this).WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => timestampDate, name: "TSDR");
+            Registers.TimestampSubSecond.Define(this).WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => timestampSubSecond, name: "TSSSR");
             Registers.AlarmA.Define(this).WithValueField(0, 32, out alarmA, name: "ALRMAR");
             Registers.AlarmASubSecond.Define(this).WithValueField(0, 32, name: "ALRMASSR");
             Registers.AlarmB.Define(this).WithValueField(0, 32, out alarmB, name: "ALRMBR");
@@ -337,6 +361,9 @@ namespace Antmicro.Renode.Peripherals.STM32
             Registers.AlarmBBinary.Define(this).WithValueField(0, 32, name: "ALRBBINR");
         }
 
+        private uint timestampTime, timestampDate, timestampSubSecond;
+        private bool timestampLevel;
+        private IFlagRegisterField timestampEnable, timestampFallingEdge;
         private DateTime calendar;
         private TimeInterval epoch;
         private bool initMode;

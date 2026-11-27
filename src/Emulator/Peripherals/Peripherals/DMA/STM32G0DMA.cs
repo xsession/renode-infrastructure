@@ -74,10 +74,10 @@ namespace Antmicro.Renode.Peripherals.DMA
                         {
                             return;
                         }
+                        // GIF is the OR of the flags: clearing one flag must not clear the others
                         channels[j].TransferComplete = false;
-                        channels[j].GlobalInterrupt = false;
                     },
-                    name: $"Transfer complete flag clear for channel {j} (CTEIF{j})");
+                    name: $"Transfer complete flag clear for channel {j} (CTCIF{j})");
                 interruptFlagClear.DefineFlagField(j * 4 + 2, FieldMode.Write,
                     writeCallback: (_, val) =>
                     {
@@ -86,7 +86,6 @@ namespace Antmicro.Renode.Peripherals.DMA
                             return;
                         }
                         channels[j].HalfTransfer = false;
-                        channels[j].GlobalInterrupt = false;
                     },
                     name: $"Half transfer flag clear for channel {j} (CHTIF{j})");
                 interruptFlagClear.Tag($"Transfer error flag clear for channel {j} (CTEIF{j})", j * 4 + 3, 1);
@@ -141,6 +140,7 @@ namespace Antmicro.Renode.Peripherals.DMA
         {
             if(registers.TryWrite(offset, value))
             {
+                Update(); // a flag clear (IFCR) may drop the channel interrupt
                 return;
             }
             if(TryGetChannelNumberBasedOnOffset(offset, out var channelNo))

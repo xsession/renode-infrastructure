@@ -38,6 +38,19 @@ namespace Antmicro.Renode.Peripherals.STM32
         public override void Reset()
         {
             base.Reset();
+            // CSR reset flags (bits 24-31): a system reset sets PINRSTF next to its own cause
+            switch(STM32_ResetCause.Take(machine))
+            {
+            case STM32_ResetCause.Cause.IndependentWatchdog:
+                resetFlags.Value = 0x04 | 0x20;
+                break;
+            case STM32_ResetCause.Cause.WindowWatchdog:
+                resetFlags.Value = 0x04 | 0x40;
+                break;
+            case STM32_ResetCause.Cause.Software:
+                resetFlags.Value = 0x04 | 0x10;
+                break;
+            }
             UpdateClocks();
         }
 
