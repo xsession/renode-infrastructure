@@ -21,6 +21,7 @@ namespace Antmicro.Renode.Peripherals.Timers
     {
         public STM32L0_LpTimer(IMachine machine, ulong frequency) : base(machine.ClockSource, frequency, limit: 0x1, direction: Direction.Ascending, enabled: false, eventEnabled: true)
         {
+            this.machine = machine;
             IRQ = new GPIO();
 
             compareTimer = new LimitTimer(machine.ClockSource, frequency, this, nameof(compareTimer), 0x1, Direction.Ascending, workMode: WorkMode.OneShot, eventEnabled: true, autoUpdate: true);
@@ -223,8 +224,8 @@ namespace Antmicro.Renode.Peripherals.Timers
                             writeCallback: (_, val) =>
                             {
                                 TryEnableCompareTimer(val);
-                                compareRegisterUpdateOkStatus.Value = true;
-                                UpdateInterrupts();
+                                // CMPOK: the write reaches the LPTIM clock domain a couple of kernel clocks later
+                                AfterSynchronisation(() => compareRegisterUpdateOkStatus.Value = true);
                             })
                     .WithReservedBits(16, 16)
                 },
@@ -235,8 +236,7 @@ namespace Antmicro.Renode.Peripherals.Timers
                         writeCallback: (_, val) =>
                         {
                             Limit = val;
-                            autoReloadRegisterUpdateOkStatus.Value = true;
-                            UpdateInterrupts();
+                            AfterSynchronisation(() => autoReloadRegisterUpdateOkStatus.Value = true);
                         },
                         valueProviderCallback: _ => (uint)Limit,
                         name: "Autoreload register  (ARR)")
@@ -283,6 +283,18 @@ namespace Antmicro.Renode.Peripherals.Timers
 
         public long Size => 0x400;
 
+        // CMP/ARR writes are synchronised into the LPTIM kernel clock domain (2 kernel clocks plus the APB side); firmware
+        // such as mbed's lp_ticker rewrites CMP from the CMPOK interrupt, so an immediate CMPOK would retrigger at once
+        private void AfterSynchronisation(Action setFlag)
+        {
+            var seconds = SynchronisationClocks / (double)Math.Max(1UL, Frequency);
+            machine.ScheduleAction(TimeInterval.FromMicroseconds((ulong)Math.Max(1, Math.Round(seconds * 1e6))), _ =>
+            {
+                setFlag();
+                UpdateInterrupts();
+            });
+        }
+
         private void UpdateInterrupts()
         {
             var flag = false;
@@ -323,6 +335,9 @@ namespace Antmicro.Renode.Peripherals.Timers
             }
         }
 
+        private const int SynchronisationClocks = 2;
+
+        private readonly IMachine machine;
         private readonly LimitTimer compareTimer;
 
         private readonly DoubleWordRegisterCollection registers;

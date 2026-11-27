@@ -74,6 +74,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public override void Reset()
         {
+            lptim1Sel = lptim2Sel = lptim345Sel = 0;
             d1CpreDivider = 1;
             d1PpreDivider = 1;
             hpreDivider = 1;
@@ -435,14 +436,17 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 .WithTag("USBSEL", 20, 2)
                 .WithTag("CECSEL", 22, 2)
                 .WithReservedBits(24, 4)
-                .WithTag("LPTIM1SEL", 28, 2)
+                .WithValueField(28, 3, name: "LPTIM1SEL", writeCallback: (_, value) => { lptim1Sel = (uint)value; UpdateAPB1Frequencies(); },
+                    valueProviderCallback: _ => lptim1Sel)
                 .WithReservedBits(31, 1);
             Registers.Domain3KernelClockConfiguration.Define(this)
                 .WithTag("LPUART1SEL", 0, 3)
                 .WithReservedBits(3, 5)
                 .WithTag("I2C4SEL", 8, 2)
-                .WithTag("LPTIM2SEL", 10, 3)
-                .WithTag("LPTIM345SEL", 13, 3)
+                .WithValueField(10, 3, name: "LPTIM2SEL", writeCallback: (_, value) => { lptim2Sel = (uint)value; UpdateAPB4Frequencies(); },
+                    valueProviderCallback: _ => lptim2Sel)
+                .WithValueField(13, 3, name: "LPTIM345SEL", writeCallback: (_, value) => { lptim345Sel = (uint)value; UpdateAPB4Frequencies(); },
+                    valueProviderCallback: _ => lptim345Sel)
                 .WithTag("ADCSEL", 16, 2)
                 .WithReservedBits(18, 3)
                 .WithTag("SAI4ASEL", 21, 3)
@@ -1468,6 +1472,38 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             UpdatePeripheralsFrequency(AHB123Peripherals, 1);
         }
 
+        // LPTIMx kernel clock from LPTIM1SEL / LPTIM2SEL / LPTIM345SEL: LSE (3) or LSI (4); the other sources are
+        // left at the bus clock
+        private ulong? LowPowerTimerKernelClock(RegistrationPeripheralAlias id)
+        {
+            uint sel;
+            switch(id)
+            {
+            case RegistrationPeripheralAlias.LPTIM1:
+                sel = lptim1Sel;
+                break;
+            case RegistrationPeripheralAlias.LPTIM2:
+                sel = lptim2Sel;
+                break;
+            case RegistrationPeripheralAlias.LPTIM3:
+            case RegistrationPeripheralAlias.LPTIM4:
+            case RegistrationPeripheralAlias.LPTIM5:
+                sel = lptim345Sel;
+                break;
+            default:
+                return null;
+            }
+            switch(sel)
+            {
+            case 3:
+                return LseFrequency;
+            case 4:
+                return LsiFrequency;
+            default:
+                return null;
+            }
+        }
+
         private void UpdatePeripheralsFrequency(RegistrationPeripheralAlias[] peripherals, ulong divider)
         {
             if(SysCkBaseFrequency is null)
@@ -1487,7 +1523,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     }
 
                     var old = peripheral.Frequency;
-                    peripheral.Frequency = frequency / (d1CpreDivider * hpreDivider * divider);
+                    peripheral.Frequency = LowPowerTimerKernelClock(id) ?? frequency / (d1CpreDivider * hpreDivider * divider);
                     if(old != peripheral.Frequency)
                     {
                         this.Log(LogLevel.Debug, "{0} peripheral frequency changed to {1} from {2}", id, peripheral.Frequency, old);
@@ -1650,6 +1686,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private readonly ulong hseFrequency;
 
         private const ulong FallbackCsiFrequency = 4000000;
+        private const ulong LseFrequency = 32768;
+        private const ulong LsiFrequency = 32000;
+        private uint lptim1Sel, lptim2Sel, lptim345Sel;
         // The value of 8 MHz was picked as a default for HSE because
         // this is the most common frequency among our platforms
         private const ulong DefaultHseFrequency = 8000000;

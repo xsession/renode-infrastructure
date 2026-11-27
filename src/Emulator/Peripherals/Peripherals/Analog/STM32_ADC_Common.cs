@@ -1108,6 +1108,16 @@ namespace Antmicro.Renode.Peripherals.Analog
                 case Resolution.Bits6_8: return 8;
                 }
             }
+            else if(resolutionRange == ResolutionRange.Bits8_14)
+            {
+                switch(resolution)
+                {
+                case Resolution.Bits12_16: return 14;
+                case Resolution.Bits10_14: return 12;
+                case Resolution.Bits8_12: return 10;
+                case Resolution.Bits6_8: return 8;
+                }
+            }
             else if(resolutionRange == ResolutionRange.Bits6_12)
             {
                 switch(resolution)
@@ -1207,6 +1217,7 @@ namespace Antmicro.Renode.Peripherals.Analog
         {
             Bits8_16,
             Bits6_12,
+            Bits8_14,   // STM32U5 ADC1/ADC2: 14, 12, 10, 8 bits
         }
 
         private enum Resolution

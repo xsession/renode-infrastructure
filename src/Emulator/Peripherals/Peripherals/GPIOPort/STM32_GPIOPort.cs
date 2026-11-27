@@ -61,6 +61,7 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
             mode = new Mode[NumberOfPins];
             outputState = new bool[NumberOfPins];
             externalState = new bool[NumberOfPins];
+            externallyDriven = new bool[NumberOfPins];
             outputSpeed = new OutputSpeed[NumberOfPins];
             pullUpPullDown = new PullUpPullDown[NumberOfPins];
 
@@ -116,11 +117,44 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
             }
 
             externalState[number] = value;
+            externallyDriven[number] = true;
             if(mode[number] == Mode.Input || mode[number] == Mode.AlternateFunction)
             {
                 WritePin(number, value);
             }
             // Don't call base as the State write needs to be conditional on the pin mode.
+        }
+
+        /// <summary>Stop driving <paramref name="number"/> from outside: an input then reads its pull-up or pull-down
+        /// (PUPDR), or keeps the last level without one.</summary>
+        public void Release(int number)
+        {
+            if(!CheckPinNumber(number))
+            {
+                return;
+            }
+            externallyDriven[number] = false;
+            if(mode[number] == Mode.Input)
+            {
+                WritePin(number, InputLevel(number));
+            }
+        }
+
+        // level of a pin read as an input: the external drive, else its pull resistor
+        private bool InputLevel(int number)
+        {
+            if(!externallyDriven[number])
+            {
+                if(pullUpPullDown[number] == PullUpPullDown.Up)
+                {
+                    return true;
+                }
+                if(pullUpPullDown[number] == PullUpPullDown.Down)
+                {
+                    return false;
+                }
+            }
+            return externalState[number];
         }
 
         public IGPIOReceiver GetLocalReceiver(int pin)
@@ -172,7 +206,7 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                 // or external input should not be applied for them.
                 return;
             }
-            WritePin(number, newMode == Mode.Output ? outputState[number] : externalState[number]);
+            WritePin(number, newMode == Mode.Output ? outputState[number] : InputLevel(number));
         }
 
         private void GuardPinAction(int number, string name, Action action)
@@ -221,7 +255,14 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                 {(long)Registers.PullUpPullDown, new DoubleWordRegister(this)
                     .WithEnumFields<DoubleWordRegister, PullUpPullDown>(0, 2, NumberOfPins, name: "PUPDR0",
                         valueProviderCallback: (idx, _) => pullUpPullDown[idx],
-                        changeCallback: (idx, _, val) => GuardPinAction(idx, "PUPDR0", () => pullUpPullDown[idx] = val))
+                        changeCallback: (idx, _, val) => GuardPinAction(idx, "PUPDR0", () =>
+                        {
+                            pullUpPullDown[idx] = val;
+                            if(mode[idx] == Mode.Input)
+                            {
+                                WritePin(idx, InputLevel(idx));
+                            }
+                        }))
                 },
                 {(long)Registers.InputData, new DoubleWordRegister(this)
                     .WithValueField(0, 16, FieldMode.Read, valueProviderCallback: _ => BitHelper.GetValueFromBitsArray(State), name: "IDR")
@@ -326,6 +367,7 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
         private readonly Mode[] mode;
         private readonly bool[] outputState;
         private readonly bool[] externalState;
+        private readonly bool[] externallyDriven;
         private readonly OutputSpeed[] outputSpeed;
         private readonly PullUpPullDown[] pullUpPullDown;
         private readonly HashSet<InvertedAFPin> invertedAFPins = new HashSet<InvertedAFPin>();
