@@ -82,6 +82,7 @@ namespace Antmicro.Renode.Peripherals.ESP8266
         {
             if(offset == RandomRegister)
             {
+                var random = Random;
                 return (uint)random.Next() ^ ((uint)random.Next() << 16);
             }
             if(fixedValues.TryGetValue(offset, out var f))
@@ -98,7 +99,23 @@ namespace Antmicro.Renode.Peripherals.ESP8266
         private readonly long size;
         private readonly Dictionary<long, uint> regs = new Dictionary<long, uint>();
         private readonly Dictionary<long, uint> fixedValues = new Dictionary<long, uint>();
-        private readonly Random random = new Random(8266);
+        // one sequence per machine (seeded from its name), so several emulated chips do not draw the same numbers
+        private Random Random => random ?? (random = new Random(8266 ^ StableHash(MachineName)));
+
+        private string MachineName =>
+            Antmicro.Renode.Core.EmulationManager.Instance.CurrentEmulation.TryGetMachineName(machine, out var n) ? n : "";
+
+        internal static int StableHash(string text)
+        {
+            var h = 17;
+            foreach(var c in text)
+            {
+                h = unchecked(h * 31 + c);
+            }
+            return h;
+        }
+
+        private Random random;
     }
 
     /// <summary>

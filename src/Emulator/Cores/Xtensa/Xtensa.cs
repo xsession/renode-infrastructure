@@ -57,6 +57,24 @@ namespace Antmicro.Renode.Peripherals.CPU
         {
             base.Reset();
             ShouldEnterDebugMode = true;
+            timeCacheValid = false;
+            ApplyProcessorId();
+        }
+
+        /// <summary>Reads of CCOUNT use the timer value cached at the last time sync plus the instructions executed
+        /// since, instead of a full time sync per read (much faster when several cores poll CCOUNT; the ESP32 sets it).
+        /// Off: every read syncs time.</summary>
+        public bool FastCycleCounter { get; set; }
+
+        /// <summary>Value of the PRID special register (the ESP32 uses 0xCDCD for its PRO CPU and 0xABAB for its APP CPU).</summary>
+        public uint ProcessorId
+        {
+            get => processorId;
+            set
+            {
+                processorId = value;
+                ApplyProcessorId();
+            }
         }
 
         public void Unregister(SemihostingUart peripheral)
@@ -76,6 +94,7 @@ namespace Antmicro.Renode.Peripherals.CPU
                 {
                     t.Divider = value;
                 }
+                timeCacheValid = false;
             }
         }
 
@@ -165,14 +184,37 @@ namespace Antmicro.Renode.Peripherals.CPU
         [Export]
         private ulong GetCPUTime()
         {
-            SyncTime();
-            return innerTimers[0].Value;
+            if(!FastCycleCounter)
+            {
+                SyncTime();
+                return innerTimers[0].Value;
+            }
+            // Firmware polls CCOUNT in tight loops (delays); a full time sync per read is very slow with several
+            // cores, so add the instructions executed since the last sync to the timer value instead.
+            // The timer value only moves at time syncs, and reading it takes the clock source's lock (contended when
+            // several cores poll CCOUNT), so it is cached until this core's time handle advances or the pending
+            // instruction count drops (a sync happened), and refreshed every 64 reads in any case.
+            var pending = TlibPeekExecutedInstructions();
+            var elapsed = TimeHandle?.TotalElapsedTime.Ticks ?? 0;
+            if(!timeCacheValid || pending < lastPending || elapsed != cachedElapsed || ++timeCacheReads >= 64)
+            {
+                cachedElapsed = elapsed;
+                cachedTimerValue = innerTimers[0].Value;
+                cachedDivider = Math.Max(1UL, innerTimers[0].Divider);
+                timeCacheReads = 0;
+                timeCacheValid = true;
+            }
+            lastPending = pending;
+            var mips = Math.Max(1u, PerformanceInMips);
+            return cachedTimerValue + pending * 1000 / mips / cachedDivider;
         }
 
         private void HandleCompareReached(int id)
         {
-            // this is a mapping for sample_controller
-            var intMap = new uint[] { 6, 10, 13 };
+            // CCOMPARE0..2 interrupt numbers of the core configuration (sample_controller by default)
+            var intMap = Model == "esp32" || Model == "esp32s2" || Model == "esp32s3" || Model == "esp8266"
+                ? new uint[] { 6, 15, 16 }
+                : new uint[] { 6, 10, 13 };
 
             // this is a mapping for baytrail
             // var intMap = new uint[] { 1, 5, 7 };
@@ -197,6 +239,21 @@ namespace Antmicro.Renode.Peripherals.CPU
             innerTimers[id].Compare = value;
         }
 
+        private void ApplyProcessorId()
+        {
+            if(processorId != 0)
+            {
+                SetRegisterValue32((int)XtensaRegisters.PRID, processorId);
+            }
+        }
+
+        private uint processorId;
+        private bool timeCacheValid;
+        private ulong cachedTimerValue;
+        private ulong cachedDivider = 1;
+        private ulong lastPending;
+        private ulong cachedElapsed;
+        private int timeCacheReads;
         private SemihostingUart semihostingUart = null;
 
 #pragma warning disable 649
@@ -206,6 +263,9 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         [Import]
         private readonly Action<uint> TlibSetSingleStep;
+
+        [Import]
+        private readonly Func<ulong> TlibPeekExecutedInstructions;
 #pragma warning restore 649
 
         private readonly ComparingTimer[] innerTimers;
