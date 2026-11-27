@@ -1,34 +1,56 @@
 //
-// Copyright (c) Antmicro
+// Copyright (c) Antmicro, (c) 2026 embeddyn contributors
 // This file is licensed under the MIT License.
-//
-// Atmel AVR 8-bit RISC CPU emulation core.
-//
-// Architecture notes:
-//   - 32 × 8-bit general purpose registers R0-R31
-//   - Pointer register pairs: X(R27:R26), Y(R29:R28), Z(R31:R30)
-//   - 8-bit SREG status register
-//   - Harvard architecture; program memory separate from data memory
-//   - Data memory mapped at 0x800000 offset in Renode system bus
 //
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
+using Antmicro.Renode.Peripherals.Bus;
 using Antmicro.Renode.Utilities.Binding;
 
 using Endianess = ELFSharp.ELF.Endianess;
 
 namespace Antmicro.Renode.Peripherals.CPU
 {
-    [GPIO(NumberOfInputs = 1)]
+    /// <summary>
+    /// A peripheral whose interrupt flag the hardware clears when the CPU enters its vector (e.g. timer
+    /// overflow, USART TX complete), or that must know when its vector was taken.
+    /// </summary>
+    public interface IAVRInterruptAcknowledge : IPeripheral
+    {
+        void InterruptAcknowledged(int vector);
+    }
+
+    /// <summary>
+    /// 8-bit AVR CPU (classic megaAVR "AVRe/AVRe+" and megaAVR-0 "AVRxt"). Instructions run in the
+    /// avr_core interpreter in tlib; cpuType selects the device (atmega328p, atmega32u4, atmega2560,
+    /// atmega1280, atmega1284p, atmega4809, atmega4808, atmega168, attiny85).
+    ///
+    /// Bus layout: program memory at 0x000000 (byte addresses; the PC is a byte address), data-space
+    /// address a at 0x800000 + a. R0-R31, SREG, SP, RAMPZ and EIND are inside the CPU.
+    ///
+    /// Interrupts: GPIO input n is interrupt vector n (1 = INT0 on classic parts, NMI on AVRxt). The
+    /// lowest-numbered active input is taken when SREG.I is set; then every peripheral implementing
+    /// <see cref="IAVRInterruptAcknowledge"/> is told the vector. On AVRxt parts SREG.I is not cleared on
+    /// entry; instead no other level-0 interrupt is taken until RETI (CPUINT.STATUS.LVL0EX).
+    ///
+    /// Timing: each instruction declares its AVR cycle count, so set <c>PerformanceInMips</c> to the clock
+    /// frequency in MHz (16 for a 16 MHz Uno).
+    /// </summary>
+    [GPIO(NumberOfInputs = 128)]
     public partial class AVR : TranslationCPU
     {
         public AVR(string cpuType, IMachine machine)
             : base(cpuType, machine, Endianess.LittleEndian)
         {
+            IsAVRxt = cpuType == "atmega4809" || cpuType == "atmega4808";
+            sleepControlAddress = IsAVRxt ? 0x800050u : 0x800053u;
         }
+
+        public const ulong DataBase = 0x800000;
 
         public override string Architecture     => "avr";
         public override string GDBArchitecture  => "avr";
@@ -40,59 +62,195 @@ namespace Antmicro.Renode.Peripherals.CPU
         public override List<GDBFeatureDescriptor> GDBFeatures =>
             new List<GDBFeatureDescriptor>();
 
+        public bool IsAVRxt { get; }
+
+        /// <summary>AVRxt: a level-0 interrupt is executing (CPUINT.STATUS.LVL0EX).</summary>
+        public bool Level0Executing => level0Executing;
+
+        /// <summary>The vector being executed (AVRxt), or -1.</summary>
+        public int ExecutingVector { get; private set; } = -1;
+
+        /// <summary>
+        /// Start of the application section (megaAVR 0-series BOOTEND fuse · 256, e.g. 0x200 on the Arduino Uno WiFi
+        /// Rev2): the CPU starts there after a reset and takes its interrupt vectors from there.
+        /// </summary>
+        public uint ApplicationStart
+        {
+            get => applicationStart;
+            set
+            {
+                applicationStart = value;
+                TlibSetApplicationStart(value);
+            }
+        }
+
+        /// <summary>Vector table at the start of the boot section (MCUCR.IVSEL) or at 0.</summary>
+        public void SetVectorBase(uint byteAddress)
+        {
+            TlibSetVectorBase(byteAddress);
+        }
+
+        /// <summary>Raised when the CPU enters an interrupt vector.</summary>
+        public event Action<int> InterruptEntered;
+        public event Action WatchdogReset;
+        /// <summary>SPM: byte address (Z with RAMPZ) and R1:R0.</summary>
+        public event Action<uint, ushort> StoreProgramMemory;
+        /// <summary>SLEEP with sleep enabled: the CPU stopped.</summary>
+        public event Action Sleeping;
+        public event Action Woken;
+
+        public override void Reset()
+        {
+            base.Reset();
+            lock(pending)
+            {
+                level0Executing = false;
+                ExecutingVector = -1;
+                Publish();
+            }
+        }
+
         public override void OnGPIO(int number, bool value)
         {
-            switch(number)
+            if(number < 0 || number >= 128)
             {
-            case 0:
-                base.OnGPIO(number, value);
-                break;
-            default:
-                this.Log(LogLevel.Warning, "AVR: GPIO index {0} out of range", number);
-                break;
+                this.Log(LogLevel.Warning, "AVR: interrupt vector {0} out of range", number);
+                return;
+            }
+            lock(pending)
+            {
+                if(value)
+                {
+                    pending.Add(number);
+                }
+                else
+                {
+                    pending.Remove(number);
+                }
+                Publish();
             }
         }
 
         protected override Interrupt DecodeInterrupt(int number)
         {
-            switch(number)
+            if(number == 0)
             {
-            case 0:  return Interrupt.Hard;
-            default: throw InvalidInterruptNumberException;
+                return Interrupt.Hard;
             }
+            throw InvalidInterruptNumberException;
         }
 
         protected override string GetExceptionDescription(ulong exceptionIndex)
         {
-            return ExceptionDescriptionsMap.TryGetValue(exceptionIndex, out var result)
-                ? result
-                : base.GetExceptionDescription(exceptionIndex);
+            return exceptionIndex == 1 ? "Undefined opcode" : base.GetExceptionDescription(exceptionIndex);
+        }
+
+        // the lowest pending vector, held back on AVRxt while a level-0 interrupt executes
+        private void Publish()
+        {
+            var best = pending.Count > 0 ? pending.Min : -1;
+            if(IsAVRxt && level0Executing)
+            {
+                best = -1;
+            }
+            TlibSetPendingVector(best);
+            base.OnGPIO(0, best > 0);
         }
 
         [Export]
-        private int FindBestInterrupt()
+        private void AcknowledgeInterrupt(int vector)
         {
-            return 0;
+            if(IsAVRxt)
+            {
+                lock(pending)
+                {
+                    level0Executing = true;
+                    ExecutingVector = vector;
+                    Publish();
+                }
+            }
+            if(acknowledgers == null)
+            {
+                acknowledgers = machine.GetPeripheralsOfType<IAVRInterruptAcknowledge>().ToList();
+            }
+            foreach(var p in acknowledgers)
+            {
+                p.InterruptAcknowledged(vector);
+            }
+            InterruptEntered?.Invoke(vector);
         }
 
         [Export]
-        private void AcknowledgeInterrupt(int interruptNumber)
+        private void AvrReti()
         {
-            this.NoisyLog("AVR: Acknowledged interrupt {0}", interruptNumber);
+            if(IsAVRxt)
+            {
+                lock(pending)
+                {
+                    level0Executing = false;
+                    ExecutingVector = -1;
+                    Publish();
+                }
+            }
+        }
+
+        [Export]
+        private int AvrSleep()
+        {
+            var enabled = (machine.SystemBus.ReadByte(sleepControlAddress, this) & 1) != 0;
+            if(enabled)
+            {
+                Sleeping?.Invoke();
+            }
+            return enabled ? 1 : 0;
+        }
+
+        [Export]
+        private void AvrWake()
+        {
+            Woken?.Invoke();
+        }
+
+        [Export]
+        private void AvrWdr()
+        {
+            WatchdogReset?.Invoke();
+        }
+
+        [Export]
+        private void AvrSpm(uint address, uint data)
+        {
+            if(StoreProgramMemory != null)
+            {
+                StoreProgramMemory(address, (ushort)data);
+            }
+            else
+            {
+                this.Log(LogLevel.Warning, "AVR: SPM to 0x{0:X5} with no NVM controller", address);
+            }
+        }
+
+        [Export]
+        private void AvrUndefined(uint pc, uint opcode)
+        {
+            this.Log(LogLevel.Warning, "AVR: undefined opcode 0x{0:X4} at 0x{1:X5}, executed as NOP", opcode, pc);
         }
 
         [Export]
         private void OnCpuHalted()
         {
-            IsHalted = true;
         }
 
         [Export]
         private void OnCpuPowerDown()
         {
-            IsHalted = true;
-            this.NoisyLog("AVR: CPU powered down (SLEEP)");
         }
+
+        private readonly SortedSet<int> pending = new SortedSet<int>();
+        private readonly ulong sleepControlAddress;
+        private bool level0Executing;
+        private uint applicationStart;
+        private List<IAVRInterruptAcknowledge> acknowledgers;
 
 #pragma warning disable 649
         [Import]
@@ -103,26 +261,15 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         [Import]
         private readonly Action TlibSetWfi;
-#pragma warning restore 649
 
-        private readonly Dictionary<ulong, string> ExceptionDescriptionsMap =
-            new Dictionary<ulong, string>
-        {
-            { 0,  "RESET" },
-            { 1,  "INT0 — External interrupt 0" },
-            { 2,  "INT1 — External interrupt 1" },
-            { 3,  "PCINT0 — Pin change interrupt 0" },
-            { 4,  "PCINT1 — Pin change interrupt 1" },
-            { 5,  "PCINT2 — Pin change interrupt 2" },
-            { 6,  "WDT — Watchdog timer" },
-            { 14, "TIMER1_OVF — Timer1 overflow" },
-            { 17, "TIMER0_OVF — Timer0 overflow" },
-            { 18, "SPI_STC — SPI transfer complete" },
-            { 19, "USART_RX — USART receive complete" },
-            { 20, "USART_UDRE — USART data register empty" },
-            { 21, "USART_TX — USART transmit complete" },
-            { 25, "TWI — 2-wire serial interface" },
-            { 63, "Undefined instruction" },
-        };
+        [Import]
+        private readonly Action<int> TlibSetPendingVector;
+
+        [Import]
+        private readonly Action<uint> TlibSetVectorBase;
+
+        [Import]
+        private readonly Action<uint> TlibSetApplicationStart;
+#pragma warning restore 649
     }
 }

@@ -11,6 +11,7 @@ using System.Collections.ObjectModel;
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Core.Structure.Registers;
 using Antmicro.Renode.Logging;
+using Antmicro.Renode.Time;
 using Antmicro.Renode.Peripherals.Bus;
 
 namespace Antmicro.Renode.Peripherals.DMA
@@ -18,7 +19,8 @@ namespace Antmicro.Renode.Peripherals.DMA
     public class STM32G0DMA : IDoubleWordPeripheral, IKnownSize, IGPIOReceiver, INumberedGPIOOutput, IDMA
     {
         // requestPacedMemoryToPeripheral: memory-to-peripheral channels move one data unit per peripheral request
-        // (wire the peripherals' DMA request outputs to the channel inputs) instead of the whole block at enable
+        // (wire the peripherals' DMA request outputs to the channel inputs) instead of the whole block at enable,
+        // and memory-to-memory blocks complete a little after the enable instead of within it
         public STM32G0DMA(IMachine machine, int numberOfChannels, bool requestPacedMemoryToPeripheral = false)
         {
             this.machine = machine;
@@ -244,7 +246,21 @@ namespace Antmicro.Renode.Peripherals.DMA
                             {
                                 return;
                             }
-                            if(memoryToMemory.Value
+                            if(memoryToMemory.Value && parent.RequestPacedMemoryToPeripheral)
+                            {
+                                // a block copy takes time (about one AHB cycle per data unit): complete it later, so that
+                                // software can enter sleep before the transfer-complete interrupt, as on the chip
+                                var delay = TimeInterval.FromMicroseconds(1 + dataCount.Value / 20);
+                                parent.machine.ScheduleAction(delay, ___ =>
+                                {
+                                    if(Enabled && dataCount.Value != 0)
+                                    {
+                                        DoTransfer();
+                                        parent.Update();
+                                    }
+                                });
+                            }
+                            else if(memoryToMemory.Value
                                || (transferDirection.Value == TransferDirection.MemoryToPeripheral && !parent.RequestPacedMemoryToPeripheral))
                             {
                                 DoTransfer();

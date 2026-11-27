@@ -59,6 +59,13 @@ namespace Antmicro.Renode.Peripherals.DMA
         {
             var controlRegister = new DoubleWordRegister(this)
                 .WithFlag(0, out startFlag, name: "Start", writeCallback: (old, @new) => { if(@new) DoTransfer(); })
+                // TEIE, TCIE, TWIE, CAEIE, CTCIE, CEIE: kept so that the HAL interrupt handler sees them
+                .WithFlag(8, name: "TEIE")
+                .WithFlag(9, out transferCompleteInterruptEnable, name: "TCIE")
+                .WithFlag(10, name: "TWIE")
+                .WithFlag(11, name: "CAEIE")
+                .WithFlag(12, name: "CTCIE")
+                .WithFlag(13, name: "CEIE")
                 .WithEnumField(16, 2, out dma2dMode, name: "Mode")
             ;
 
@@ -384,7 +391,10 @@ namespace Antmicro.Renode.Peripherals.DMA
 
             startFlag.Value = false;
             transferCompleteFlag.Value = true;
-            IRQ.Set();
+            if(transferCompleteInterruptEnable.Value)
+            {
+                IRQ.Set();
+            }
         }
 
         private void DoCopy(ulong sourceAddress, ulong destinationAddress, byte[] sourceBuffer, int sourceOffset = 0, int destinationOffset = 0, int count = 1, Func<byte[], int, byte[]> converter = null)
@@ -428,6 +438,7 @@ namespace Antmicro.Renode.Peripherals.DMA
 
         private readonly IBusController sysbus;
         private readonly IFlagRegisterField startFlag;
+        private readonly IFlagRegisterField transferCompleteInterruptEnable;
         private readonly IFlagRegisterField transferCompleteFlag;
         private readonly IEnumRegisterField<Mode> dma2dMode;
         private readonly IValueRegisterField numberOfLineField;
