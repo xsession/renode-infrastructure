@@ -160,6 +160,7 @@ namespace Antmicro.Renode.Peripherals.DMA
             }
 
             var channel = channels[number - 1];
+            channel.RequestLevel = value;
 
             // A request is taken on its rising edge: a peripheral that pulses its request again while a transfer
             // is in progress (e.g. a USART whose TDR empties at once) must not have it cancelled by the falling edge.
@@ -265,6 +266,12 @@ namespace Antmicro.Renode.Peripherals.DMA
                             {
                                 DoTransfer();
                             }
+                            else if(RequestLevel)
+                            {
+                                // the peripheral asserted its (level) request before the channel was enabled, e.g. a
+                                // USART whose TXE is already set when software enables DMAT first: serve it now
+                                parent.OnGPIO(channelNumber + 1, true);
+                            }
                         },
                         name: "Channel enable (EN)")
                     .WithFlag(1, out transferCompleteInterruptEnable, name: "Transfer complete interrupt enable (TCIE)")
@@ -364,6 +371,8 @@ namespace Antmicro.Renode.Peripherals.DMA
             public bool TransferCompleteInterruptEnable => transferCompleteInterruptEnable.Value;
 
             public bool TransferRequested { get; set; }
+
+            public bool RequestLevel { get; set; }
 
             public bool TransferInProgress { get; set; }
 

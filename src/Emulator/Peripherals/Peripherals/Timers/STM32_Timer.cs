@@ -301,6 +301,11 @@ namespace Antmicro.Renode.Peripherals.Timers
                         {
                             Value = autoReloadValue;
                         }
+                        if(val)
+                        {
+                            // an update event loads the preloaded ARR into the shadow register (ARPE)
+                            Limit = autoReloadValue;
+                        }
 
                         repetitionsLeft = (uint)repetitionCounter.Value;
                         if(val && (masterModeSelection.Value == MasterModeReset || masterModeSelection.Value == MasterModeUpdate))

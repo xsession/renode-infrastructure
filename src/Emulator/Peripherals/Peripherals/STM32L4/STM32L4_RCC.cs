@@ -20,7 +20,9 @@ namespace Antmicro.Renode.Peripherals.STM32
     /// drives the frequencies of what is given: <c>systick</c> (HCLK), <c>apb1Timers</c>/<c>apb2Timers</c> (twice
     /// PCLKx when the APB prescaler is not 1) and <c>lptimers</c> (CCIPR LPTIMxSEL: PCLK1, LSI, HSI16, LSE). The
     /// reset/enable/sleep-enable registers and CCIPR/CCIPR2 are kept for the software. <see cref="SystemClock"/>,
-    /// <see cref="Hclk"/>, <see cref="Pclk1"/> and <see cref="Pclk2"/> give the current frequencies.
+    /// <see cref="Hclk"/>, <see cref="Pclk1"/> and <see cref="Pclk2"/> give the current frequencies. Switching an
+    /// oscillator or PLL on sets its ready flag in CIFR when CIER enables it, and <see cref="IRQ"/> (the RCC vector)
+    /// follows CIFR; CICR clears the flags.
     /// </summary>
     public class STM32L4_RCC : BasicDoubleWordPeripheral, IKnownSize
     {
@@ -42,8 +44,12 @@ namespace Antmicro.Renode.Peripherals.STM32
         public override void Reset()
         {
             base.Reset();
+            interruptFlags = 0;
+            IRQ.Unset();
             UpdateClocks();
         }
+
+        public GPIO IRQ { get; } = new GPIO();
 
         public long Size => 0x400;
 
@@ -168,7 +174,18 @@ namespace Antmicro.Renode.Peripherals.STM32
                 .WithFlag(28, out var sai2On, name: "PLLSAI2ON")
                 .WithFlag(29, FieldMode.Read, valueProviderCallback: _ => sai2On.Value, name: "PLLSAI2RDY")
                 .WithReservedBits(30, 2)
-                .WithWriteCallback((_, __) => UpdateClocks());
+                .WithWriteCallback((oldValue, value) =>
+                {
+                    // MSI, HSI16, HSE, PLL, PLLSAI1, PLLSAI2: CR bit -> CIFR ready flag
+                    foreach(var (bit, flag) in new[] { (0, 2), (8, 3), (16, 4), (24, 5), (26, 6), (28, 7) })
+                    {
+                        if(TurnedOn(oldValue, value, bit))
+                        {
+                            SetReadyFlag(flag);
+                        }
+                    }
+                    UpdateClocks();
+                });
 
             Registers.InternalClockSourcesCalibration.Define(this, 0x40000000)
                 .WithValueField(0, 32, name: "ICSCR");
@@ -203,9 +220,13 @@ namespace Antmicro.Renode.Peripherals.STM32
 
             Registers.PLLSAI1Configuration.Define(this, 0x1000).WithValueField(0, 32, name: "PLLSAI1CFGR");
             Registers.PLLSAI2Configuration.Define(this, 0x1000).WithValueField(0, 32, name: "PLLSAI2CFGR");
-            Registers.ClockInterruptEnable.Define(this).WithValueField(0, 32, name: "CIER");
-            Registers.ClockInterruptFlag.Define(this).WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => 0, name: "CIFR");
-            Registers.ClockInterruptClear.Define(this).WithValueField(0, 32, FieldMode.Write, name: "CICR");
+            Registers.ClockInterruptEnable.Define(this).WithValueField(0, 32, out interruptEnable, name: "CIER");
+            Registers.ClockInterruptFlag.Define(this).WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => interruptFlags, name: "CIFR");
+            Registers.ClockInterruptClear.Define(this).WithValueField(0, 32, FieldMode.Write, writeCallback: (_, value) =>
+            {
+                interruptFlags &= ~(uint)value;
+                IRQ.Set(interruptFlags != 0);
+            }, name: "CICR");
 
             foreach(var (reg, reset) in new[]
             {
@@ -240,7 +261,8 @@ namespace Antmicro.Renode.Peripherals.STM32
                 .WithReservedBits(17, 7)
                 .WithFlag(24, name: "LSCOEN")
                 .WithFlag(25, name: "LSCOSEL")
-                .WithReservedBits(26, 6);
+                .WithReservedBits(26, 6)
+                .WithWriteCallback((oldValue, value) => { if(TurnedOn(oldValue, value, 0)) { SetReadyFlag(1); } });
 
             Registers.ControlStatus.Define(this, 0x0C000600)
                 .WithFlag(0, out var lsiOn, name: "LSION")
@@ -250,7 +272,14 @@ namespace Antmicro.Renode.Peripherals.STM32
                 .WithReservedBits(12, 11)
                 .WithFlag(23, FieldMode.Write, writeCallback: (_, val) => { if(val) { resetFlags.Value = 0; } }, name: "RMVF")
                 .WithValueField(24, 8, out resetFlags, name: "reset flags")
-                .WithWriteCallback((_, __) => UpdateClocks());
+                .WithWriteCallback((oldValue, value) =>
+                {
+                    if(TurnedOn(oldValue, value, 0))
+                    {
+                        SetReadyFlag(0);
+                    }
+                    UpdateClocks();
+                });
 
             Registers.ClockRecovery.Define(this)
                 .WithFlag(0, out var hsi48On, name: "HSI48ON")
@@ -259,6 +288,22 @@ namespace Antmicro.Renode.Peripherals.STM32
                 .WithValueField(7, 9, FieldMode.Read, valueProviderCallback: _ => 0x40, name: "HSI48CAL")
                 .WithReservedBits(16, 16);
         }
+
+        private static bool TurnedOn(uint oldValue, uint value, int bit) => ((value & ~oldValue) & (1u << bit)) != 0;
+
+        private void SetReadyFlag(int flag)
+        {
+            // CIFR xRDYF: set when the clock becomes ready and its CIER xRDYIE is set
+            if((interruptEnable.Value & (1u << flag)) == 0)
+            {
+                return;
+            }
+            interruptFlags |= 1u << flag;
+            IRQ.Set(true);
+        }
+
+        private uint interruptFlags;
+        private IValueRegisterField interruptEnable;
 
         private static readonly long[] MsiRanges =
             { 100000, 200000, 400000, 800000, 1000000, 2000000, 4000000, 8000000, 16000000, 24000000, 32000000, 48000000 };
