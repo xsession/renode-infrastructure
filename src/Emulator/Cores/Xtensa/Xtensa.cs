@@ -37,7 +37,10 @@ namespace Antmicro.Renode.Peripherals.CPU
         public override void OnGPIO(int number, bool value)
         {
             TlibSetIrqPendingBit((uint)number, value ? 1u : 0u);
-            base.OnGPIO(number, value);
+            // The core keeps the state of every interrupt line in INTSET and works out from it, PS and INTENABLE
+            // whether to interrupt. A line going low must therefore not withdraw the CPU's interrupt request
+            // (another line may still be pending): always ask the core to re-check instead.
+            base.OnGPIO(number, true);
         }
 
         public void Register(SemihostingUart peripheral, NullRegistrationPoint registrationPoint)
@@ -61,6 +64,25 @@ namespace Antmicro.Renode.Peripherals.CPU
             semihostingUart = null;
             machine.UnregisterAsAChildOf(this, peripheral);
         }
+
+        /// <summary>Divider between the frequency the core was built with and its cycle counter (CCOUNT) and
+        /// CCOMPARE timers, for parts that switch their CPU clock at run time (the ESP8266's 80/160 MHz).</summary>
+        public ulong CycleCounterDivider
+        {
+            get => innerTimers[0].Divider;
+            set
+            {
+                foreach(var t in innerTimers)
+                {
+                    t.Divider = value;
+                }
+            }
+        }
+
+        /// <summary>The translation library schedules CCOMPARE in units 1000 times those it counts CCOUNT in;
+        /// a platform whose cycle timer runs in the units CCOUNT uses (ESP8266: ns) sets this to 1000 so both agree.
+        /// 1 keeps the original behaviour.</summary>
+        public ulong CompareTimeScale { get; set; } = 1;
 
         public override string GetLLVMTriple(uint flags) => AllLLVMTriples[0];
 
@@ -154,7 +176,9 @@ namespace Antmicro.Renode.Peripherals.CPU
 
             // this is a mapping for baytrail
             // var intMap = new uint[] { 1, 5, 7 };
-            TlibSetIrqPendingBit(intMap[id], 1u);
+            // through OnGPIO so the core is also asked to take the interrupt (setting INTSET alone waits until
+            // the program happens to run an instruction that re-checks interrupts)
+            OnGPIO((int)intMap[id], true);
         }
 
         [Export]
@@ -165,6 +189,11 @@ namespace Antmicro.Renode.Peripherals.CPU
                 throw new Exception($"Unsupported compare #{id}");
             }
 
+            if(CompareTimeScale > 1)
+            {
+                var now = innerTimers[id].Value;
+                value = value > now ? now + (value - now) / CompareTimeScale : value;
+            }
             innerTimers[id].Compare = value;
         }
 
