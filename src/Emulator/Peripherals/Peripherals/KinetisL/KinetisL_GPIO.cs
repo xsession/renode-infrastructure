@@ -28,6 +28,7 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
         public KinetisL_GPIO(IMachine machine) : base(machine, NumberOfPins)
         {
             IRQ = new GPIO();
+            DmaRequest = new GPIO();
             portRegisters = new DoubleWordRegisterCollection(this);
             gpioRegisters = new DoubleWordRegisterCollection(this);
             DefinePortRegisters();
@@ -109,6 +110,9 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
 
         public GPIO IRQ { get; }
 
+        /// <summary>The port's DMA request: a pulse on each edge a pin's IRQC selects for DMA (1-3).</summary>
+        public GPIO DmaRequest { get; }
+
         private bool ComputeLevel(int pin)
         {
             var mux = Mux(pin);
@@ -154,6 +158,10 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
         private void CheckInterrupt(int pin, bool level, bool edge)
         {
             var config = interruptConfig[pin];
+            if(edge && Mux(pin) != 0 && ((config == 1 && level) || (config == 2 && !level) || config == 3))
+            {
+                DmaRequest.Blink();
+            }
             bool fire;
             switch(config)
             {

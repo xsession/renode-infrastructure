@@ -27,6 +27,8 @@ namespace Antmicro.Renode.Peripherals.SPI
         public KinetisL_SPI(IMachine machine) : base(machine)
         {
             IRQ = new GPIO();
+            ReceiveDmaRequest = new GPIO();
+            TransmitDmaRequest = new GPIO();
             RegistersCollection = new ByteRegisterCollection(this);
             DefineRegisters();
         }
@@ -71,6 +73,11 @@ namespace Antmicro.Renode.Peripherals.SPI
         public long Size => 0x1000;
 
         public GPIO IRQ { get; }
+
+        /// <summary>DMA requests (C2.RXDMAE: SPRF, C2.TXDMAE: SPTEF while enabled), levels for the DMAMUX.</summary>
+        public GPIO ReceiveDmaRequest { get; }
+
+        public GPIO TransmitDmaRequest { get; }
 
         public ByteRegisterCollection RegistersCollection { get; }
 
@@ -117,6 +124,8 @@ namespace Antmicro.Renode.Peripherals.SPI
         {
             IRQ.Set((interruptEnable.Value && receiveFull) || transmitInterruptEnable.Value
                 || (matchInterruptEnable.Value && matchFlag));
+            ReceiveDmaRequest.Set(receiveDma.Value && receiveFull);
+            TransmitDmaRequest.Set(transmitDma.Value && enabled.Value && master.Value);
         }
 
         private void DefineRegisters()
@@ -140,10 +149,11 @@ namespace Antmicro.Renode.Peripherals.SPI
             RegistersCollection.DefineRegister((long)Registers.Control2)
                 .WithFlag(0, name: "SPC0")
                 .WithFlag(1, name: "SPISWAI")
-                .WithReservedBits(2, 1)
+                .WithFlag(2, out receiveDma, name: "RXDMAE")
                 .WithFlag(3, name: "BIDIROE")
                 .WithFlag(4, name: "MODFEN")
-                .WithReservedBits(5, 2)
+                .WithFlag(5, out transmitDma, name: "TXDMAE")
+                .WithReservedBits(6, 1)
                 .WithFlag(7, out matchInterruptEnable, name: "SPMIE")
                 .WithWriteCallback((_, __) => UpdateInterrupt());
             RegistersCollection.DefineRegister((long)Registers.BaudRate)
@@ -186,6 +196,8 @@ namespace Antmicro.Renode.Peripherals.SPI
         private IFlagRegisterField interruptEnable;
         private IFlagRegisterField matchInterruptEnable;
         private IValueRegisterField match;
+        private IFlagRegisterField receiveDma;
+        private IFlagRegisterField transmitDma;
 
         private enum Registers
         {

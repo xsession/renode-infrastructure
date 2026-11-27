@@ -33,6 +33,7 @@ namespace Antmicro.Renode.Peripherals.Timers
             this.frequency = frequency;
             this.numberOfChannels = numberOfChannels;
             IRQ = new GPIO();
+            OverflowDmaRequest = new GPIO();
             var outputs = new Dictionary<int, IGPIO>();
             for(var i = 0; i < numberOfChannels; i++)
             {
@@ -78,6 +79,9 @@ namespace Antmicro.Renode.Peripherals.Timers
 
         public GPIO IRQ { get; }
 
+        /// <summary>DMA request on overflow (SC.DMA), a pulse per overflow.</summary>
+        public GPIO OverflowDmaRequest { get; }
+
         public IReadOnlyDictionary<int, IGPIO> Connections { get; }
 
         private long InputFrequency => sim?.TpmClock ?? frequency;
@@ -107,6 +111,10 @@ namespace Antmicro.Renode.Peripherals.Timers
         private void OnOverflow()
         {
             overflowFlag.Value = true;
+            if(overflowDma.Value)
+            {
+                OverflowDmaRequest.Blink();
+            }
             // every channel whose value is inside the period matched once during it
             for(var i = 0; i < numberOfChannels; i++)
             {
@@ -150,7 +158,7 @@ namespace Antmicro.Renode.Peripherals.Timers
                 .WithFlag(5, out centerAligned, name: "CPWMS")
                 .WithFlag(6, out overflowInterruptEnable, name: "TOIE")
                 .WithFlag(7, out overflowFlag, FieldMode.Read | FieldMode.WriteOneToClear, name: "TOF")
-                .WithFlag(8, name: "DMA")
+                .WithFlag(8, out overflowDma, name: "DMA")
                 .WithReservedBits(9, 23)
                 .WithWriteCallback((_, __) =>
                 {
@@ -224,6 +232,7 @@ namespace Antmicro.Renode.Peripherals.Timers
         private IFlagRegisterField centerAligned;
         private IFlagRegisterField overflowInterruptEnable;
         private IFlagRegisterField overflowFlag;
+        private IFlagRegisterField overflowDma;
         private IValueRegisterField modulo;
 
         private readonly IValueRegisterField[] channelControl;

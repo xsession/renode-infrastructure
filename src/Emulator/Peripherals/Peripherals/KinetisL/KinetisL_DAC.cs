@@ -38,6 +38,9 @@ namespace Antmicro.Renode.Peripherals.Analog
 
         public GPIO IRQ { get; }
 
+        /// <summary>Raised when <see cref="OutputVoltage"/> may have changed (comparators listen to it).</summary>
+        public event System.Action OutputChanged;
+
         public double OutputVoltage => enable.Value ? referenceVoltage * (Data(CurrentEntry) + 1) / 4096.0 : 0;
 
         private int CurrentEntry => bufferEnable.Value ? (int)readPointer.Value : 0;
@@ -47,6 +50,7 @@ namespace Antmicro.Renode.Peripherals.Analog
         private void Changed()
         {
             this.Log(LogLevel.Debug, "Output {0:F3} V", OutputVoltage);
+            OutputChanged?.Invoke();
         }
 
         protected override void DefineRegisters()

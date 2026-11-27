@@ -27,6 +27,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public long Size => 0x1000;
 
+        /// <summary>PMCTRL.STOPM selects a low-leakage stop (LLS = 3, VLLSx = 4): the LLWU's wake-up sources apply.</summary>
+        public bool LowLeakageStopSelected => stopMode.Value == 3 || stopMode.Value == 4;
+
         protected override void DefineRegisters()
         {
             Registers.PowerModeProtection.Define(this)
@@ -38,7 +41,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 .WithFlag(5, name: "AVLP")
                 .WithReservedBits(6, 2);
             Registers.PowerModeControl.Define(this)
-                .WithValueField(0, 3, name: "STOPM")
+                .WithValueField(0, 3, out stopMode, name: "STOPM")
                 .WithFlag(3, FieldMode.Read, valueProviderCallback: _ => false, name: "STOPA")
                 .WithReservedBits(4, 1)
                 .WithValueField(5, 2, out runMode, writeCallback: (_, val) =>
@@ -56,6 +59,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         }
 
         private IValueRegisterField runMode;
+        private IValueRegisterField stopMode;
 
         private enum Registers
         {
@@ -114,8 +118,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
     }
 
     /// <summary>
-    /// Reset Control Module of the Kinetis L family (KL05 RM chapter 16): SRS0/SRS1 report a power-on reset
-    /// (POR and LVD), and the reset pin filter registers are kept.
+    /// Reset Control Module of the Kinetis L family (KL05 RM chapter 16): SRS0/SRS1 report the cause of the last
+    /// reset: power-on (POR and LVD) at start, WDOG after a COP timeout (recorded by the SIM). The reset pin filter
+    /// registers are kept.
     /// </summary>
     [AllowedTranslations(AllowedTranslation.WordToByte | AllowedTranslation.DoubleWordToByte)]
     public class KinetisL_RCM : BasicBytePeripheral, IKnownSize
@@ -125,12 +130,25 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             DefineRegisters();
         }
 
+        public override void Reset()
+        {
+            base.Reset();
+            // a machine reset after a COP timeout reports WDOG; any other reset counts as a pin reset after the
+            // first power-on
+            var cause = STM32.STM32_ResetCause.Take(machine);
+            resetStatus = (byte)(cause == STM32.STM32_ResetCause.Cause.IndependentWatchdog ? 0x20 : (poweredOn ? 0x40 : 0x82));
+            poweredOn = true;
+        }
+
+        private byte resetStatus = 0x82;
+        private bool poweredOn;
+
         public long Size => 0x1000;
 
         protected override void DefineRegisters()
         {
             Registers.SystemResetStatus0.Define(this)
-                .WithValueField(0, 8, FieldMode.Read, valueProviderCallback: _ => 0x82, name: "SRS0");
+                .WithValueField(0, 8, FieldMode.Read, valueProviderCallback: _ => resetStatus, name: "SRS0");
             Registers.SystemResetStatus1.Define(this)
                 .WithValueField(0, 8, FieldMode.Read, valueProviderCallback: _ => 0x00, name: "SRS1");
             Registers.ResetPinFilterControl.Define(this)

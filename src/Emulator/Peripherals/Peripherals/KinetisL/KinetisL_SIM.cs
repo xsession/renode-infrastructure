@@ -16,7 +16,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 {
     /// <summary>
     /// System Integration Module of the Kinetis L family (KL05 RM chapter 12): SOPT1/2/4/5/7, SDID, the clock gates
-    /// SCGC4-7, CLKDIV1 (OUTDIV1 core, OUTDIV4 bus), FCFG1/2, the unique ID and the COP control. The clock tree
+    /// SCGC4-7, CLKDIV1 (OUTDIV1 core, OUTDIV4 bus), FCFG1/2, the unique ID and the COP watchdog (COPC write-once,
+    /// 1 kHz LPO or bus clock, windowed mode, the 0x55/0xAA service sequence; a timeout resets the machine and
+    /// is reported by the RCM). The clock tree
     /// below the MCG lives here: <see cref="CoreClock"/> drives SysTick (<c>systick</c>), <see cref="BusClock"/>
     /// the PIT; the TPMs and UART0 take <see cref="TpmClock"/>/<see cref="Uart0Clock"/> (SOPT2 TPMSRC, UART0SRC)
     /// and RTC/LPTMR <see cref="Erclk32k"/> (SOPT1 OSC32KSEL). Peripherals that depend on them subscribe to
@@ -33,13 +35,22 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             this.flashConfiguration1 = flashConfiguration1;
             this.flashConfiguration2 = flashConfiguration2;
             mcg.ClocksChanged += UpdateClocks;
+            copTimer = new LimitTimer(machine.ClockSource, LowPowerOscillator, this, "cop", limit: 1024, direction: Antmicro.Renode.Time.Direction.Ascending,
+                workMode: Antmicro.Renode.Time.WorkMode.OneShot, eventEnabled: true);
+            copTimer.LimitReached += CopTimeout;
             DefineRegisters();
+            // the COP runs from reset with its defaults (1024 ms on the LPO)
+            RestartCop();
         }
 
         public override void Reset()
         {
             base.Reset();
+            copLocked = false;
+            copSequence = 0;
+            copTimer.Reset();
             UpdateClocks();
+            RestartCop();
         }
 
         public long Size => 0x2000;
@@ -74,6 +85,62 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public const long LowPowerOscillator = 1000;
 
         public event Action ClocksChanged;
+
+        /// <summary>Restarts the COP counter from the COPC settings (disabled when COPT is 0).</summary>
+        private void RestartCop()
+        {
+            copTimer.Enabled = false;
+            if(copTimeout.Value == 0)
+            {
+                return;
+            }
+            // 1 kHz LPO: 2^5, 2^8, 2^10 cycles; bus clock: 2^13, 2^16, 2^18 cycles
+            var exponents = copBusClock.Value ? new[] { 13, 16, 18 } : new[] { 5, 8, 10 };
+            var frequency = copBusClock.Value ? BusClock : LowPowerOscillator;
+            if(frequency <= 0)
+            {
+                return;
+            }
+            copTimer.Frequency = (ulong)frequency;
+            copTimer.Limit = 1UL << exponents[copTimeout.Value - 1];
+            copTimer.Value = 0;
+            copTimer.Enabled = true;
+            copStarted = machine.ElapsedVirtualTime.TimeElapsed;
+            this.Log(LogLevel.Debug, "COP running: {0} cycles of {1} Hz", copTimer.Limit, frequency);
+        }
+
+        private void ServiceCop(byte value)
+        {
+            // the service sequence is 0x55 then 0xAA
+            if(value == 0x55)
+            {
+                copSequence = 1;
+                return;
+            }
+            if(value == 0xAA && copSequence == 1)
+            {
+                copSequence = 0;
+                if(copWindowed.Value && copBusClock.Value && copTimer.Enabled && copTimer.Value < copTimer.Limit * 3 / 4)
+                {
+                    this.Log(LogLevel.Warning, "COP serviced before its window opened: reset");
+                    CopTimeout();
+                    return;
+                }
+                if(copTimer.Enabled)
+                {
+                    copTimer.Value = 0;
+                }
+                return;
+            }
+            copSequence = 0;
+        }
+
+        private void CopTimeout()
+        {
+            this.Log(LogLevel.Warning, "COP watchdog timeout: reset");
+            STM32.STM32_ResetCause.Record(machine, STM32.STM32_ResetCause.Cause.IndependentWatchdog);
+            machine.RequestReset();
+        }
 
         private long SelectedClock(ulong source)
         {
@@ -147,18 +214,32 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 .WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => 0x4B4C3035, name: "UIDML");
             Registers.UniqueIdLow.Define(this)
                 .WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => 0x12345678, name: "UIDL");
-            // COP (watchdog) control: kept, not running (firmware disables it in SystemInit)
+            // COP watchdog: COPC is write-once after a reset; the timer starts with the reset defaults
             Registers.CopControl.Define(this, 0x0000000C)
-                .WithValueField(0, 32, writeCallback: (_, val) =>
+                .WithFlag(0, out copWindowed, writeCallback: (previous, _) => { if(copLocked) { copWindowed.Value = previous; } }, name: "COPW")
+                .WithFlag(1, out copBusClock, writeCallback: (previous, _) => { if(copLocked) { copBusClock.Value = previous; } }, name: "COPCLKS")
+                .WithValueField(2, 2, out copTimeout, writeCallback: (previous, _) => { if(copLocked) { copTimeout.Value = previous; } }, name: "COPT")
+                .WithReservedBits(4, 28)
+                .WithWriteCallback((_, __) =>
                 {
-                    if(val != 0)
+                    if(!copLocked)
                     {
-                        this.Log(LogLevel.Warning, "COP watchdog configured (0x{0:X}); not modelled", val);
+                        copLocked = true;
+                        RestartCop();
                     }
-                }, name: "COPC");
+                });
             Registers.ServiceCop.Define(this)
-                .WithValueField(0, 32, FieldMode.Write, name: "SRVCOP");
+                .WithValueField(0, 8, FieldMode.Write, writeCallback: (_, val) => ServiceCop((byte)val), name: "SRVCOP")
+                .WithReservedBits(8, 24);
         }
+
+        private bool copLocked;
+        private int copSequence;
+        private Antmicro.Renode.Time.TimeInterval copStarted;
+        private IFlagRegisterField copWindowed;
+        private IFlagRegisterField copBusClock;
+        private IValueRegisterField copTimeout;
+        private readonly LimitTimer copTimer;
 
         private IValueRegisterField osc32kSelect;
         private IValueRegisterField tpmSource;

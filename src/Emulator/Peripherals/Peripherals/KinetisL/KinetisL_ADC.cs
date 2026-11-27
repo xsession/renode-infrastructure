@@ -29,6 +29,7 @@ namespace Antmicro.Renode.Peripherals.Analog
             this.referenceVoltage = referenceVoltage;
             this.dac = dac;
             IRQ = new GPIO();
+            DmaRequest = new GPIO();
             DefineRegisters();
         }
 
@@ -55,6 +56,9 @@ namespace Antmicro.Renode.Peripherals.Analog
         public long Size => 0x1000;
 
         public GPIO IRQ { get; }
+
+        /// <summary>DMA request (SC2.DMAEN): a level while a conversion result waits.</summary>
+        public GPIO DmaRequest { get; }
 
         private double ChannelVoltage(int channel)
         {
@@ -113,6 +117,7 @@ namespace Antmicro.Renode.Peripherals.Analog
         private void UpdateInterrupt()
         {
             IRQ.Set((complete[0] && interruptEnable[0].Value) || (complete[1] && interruptEnable[1].Value));
+            DmaRequest.Set(dmaEnable.Value && (complete[0] || complete[1]));
         }
 
         private void DefineRegisters()
@@ -171,7 +176,7 @@ namespace Antmicro.Renode.Peripherals.Analog
                 .WithReservedBits(16, 16);
             Registers.StatusControl2.Define(this)
                 .WithValueField(0, 2, name: "REFSEL")
-                .WithFlag(2, name: "DMAEN")
+                .WithFlag(2, out dmaEnable, writeCallback: (_, __) => UpdateInterrupt(), name: "DMAEN")
                 .WithFlag(3, name: "ACREN")
                 .WithFlag(4, name: "ACFGT")
                 .WithFlag(5, name: "ACFE")
@@ -217,6 +222,7 @@ namespace Antmicro.Renode.Peripherals.Analog
         private IValueRegisterField mode;
         private IFlagRegisterField hardwareTrigger;
         private IFlagRegisterField continuous;
+        private IFlagRegisterField dmaEnable;
 
         private readonly double referenceVoltage;
         private readonly KinetisL_DAC dac;

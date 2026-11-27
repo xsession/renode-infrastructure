@@ -25,6 +25,8 @@ namespace Antmicro.Renode.Peripherals.UART
         {
             this.sim = sim;
             IRQ = new GPIO();
+            ReceiveDmaRequest = new GPIO();
+            TransmitDmaRequest = new GPIO();
             RegistersCollection = new ByteRegisterCollection(this);
             DefineRegisters();
         }
@@ -49,6 +51,11 @@ namespace Antmicro.Renode.Peripherals.UART
         public long Size => 0x1000;
 
         public GPIO IRQ { get; }
+
+        /// <summary>DMA requests (C5.RDMAE: RDRF, C5.TDMAE: TDRE), levels for the DMAMUX.</summary>
+        public GPIO ReceiveDmaRequest { get; }
+
+        public GPIO TransmitDmaRequest { get; }
 
         public ByteRegisterCollection RegistersCollection { get; }
 
@@ -84,6 +91,8 @@ namespace Antmicro.Renode.Peripherals.UART
                 || (receiveInterruptEnable.Value && Count > 0)
                 || (overrunInterruptEnable.Value && overrun.Value);
             IRQ.Set(irq);
+            ReceiveDmaRequest.Set(receiveDma.Value && Count > 0);
+            TransmitDmaRequest.Set(transmitDma.Value && transmitterEnable.Value);
         }
 
         private void DefineRegisters()
@@ -175,9 +184,10 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithFlag(0, name: "RESYNCDIS")
                 .WithFlag(1, name: "BOTHEDGE")
                 .WithReservedBits(2, 3)
-                .WithFlag(5, name: "RDMAE")
+                .WithFlag(5, out receiveDma, name: "RDMAE")
                 .WithReservedBits(6, 1)
-                .WithFlag(7, name: "TDMAE");
+                .WithFlag(7, out transmitDma, name: "TDMAE")
+                .WithWriteCallback((_, __) => UpdateInterrupt());
         }
 
         private IValueRegisterField baudHigh;
@@ -193,6 +203,8 @@ namespace Antmicro.Renode.Peripherals.UART
         private IFlagRegisterField transmitInterruptEnable;
         private IFlagRegisterField overrunInterruptEnable;
         private IFlagRegisterField overrun;
+        private IFlagRegisterField receiveDma;
+        private IFlagRegisterField transmitDma;
 
         private readonly KinetisL_SIM sim;
 
