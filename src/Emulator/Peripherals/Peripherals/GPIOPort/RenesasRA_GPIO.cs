@@ -25,6 +25,8 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
 
             pinDirection = new IEnumRegisterField<Direction>[numberOfConnections];
             usedAsIRQ = new IFlagRegisterField[numberOfConnections];
+            pullUp = new IFlagRegisterField[numberOfConnections];
+            externallyDriven = new bool[numberOfConnections];
             outputLatch = new bool[numberOfConnections];
 
             this.pfsMisc = pfsMisc;
@@ -171,6 +173,7 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                 return;
             }
 
+            externallyDriven[number] = true;
             base.OnGPIO(number, value);
 
             if(pinDirection[number].Value != Direction.Input)
@@ -292,9 +295,10 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                     continue;
                 }
 
-                if(TryGetInterruptOutput(i, out var irq) && irq.IsSet != State[i])
+                var level = GetInput(i);
+                if(TryGetInterruptOutput(i, out var irq) && irq.IsSet != level)
                 {
-                    irq.Set(State[i]);
+                    irq.Set(level);
                 }
             }
         }
@@ -345,7 +349,8 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                         valueProviderCallback: _ => pinDirection[idx].Value,
                         changeCallback: (_, value) => SetDirection(idx, value))
                     .WithReservedBits(3, 1)
-                    .WithFlag(4, name: "PCR")
+                    .WithFlag(4, out pullUp[idx], name: "PCR",
+                        changeCallback: (_, __) => UpdateIRQOutput())
                     .WithReservedBits(5, 1)
                     .WithFlag(6, name: "NCODR")
                     .WithReservedBits(7, 1)
@@ -381,6 +386,11 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
         private bool GetInput(int index)
         {
             var value = State[index];
+            // an input pin that nothing drives reads its pull-up (PCR)
+            if(!externallyDriven[index] && pullUp[index] != null && pullUp[index].Value && pinDirection[index].Value == Direction.Input)
+            {
+                value = true;
+            }
             if(pinDirection[index].Value == Direction.Output)
             {
                 value |= Connections[index].IsSet;
@@ -450,6 +460,8 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
         private readonly int portNumber;
         private readonly bool[] outputLatch;
         private readonly IFlagRegisterField[] usedAsIRQ;
+        private readonly IFlagRegisterField[] pullUp;
+        private readonly bool[] externallyDriven;
 
         protected class InterruptOutput
         {

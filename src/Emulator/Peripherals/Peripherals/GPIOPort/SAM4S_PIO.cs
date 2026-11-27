@@ -65,9 +65,42 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                     return;
                 }
 
+                externallyDriven |= 1u << number;
                 base.OnGPIO(number, value);
                 irqManager.RefreshInterrupts();
             }
+        }
+
+        /// <summary>Stop driving pin <paramref name="number"/> from outside: it reads its pull-up again.</summary>
+        public void Release(int number)
+        {
+            if(!CheckPinNumber(number))
+            {
+                return;
+            }
+            lock(innerLock)
+            {
+                externallyDriven &= ~(1u << number);
+                base.OnGPIO(number, (pullUpDisabled & (1u << number)) == 0);
+                irqManager.RefreshInterrupts();
+            }
+        }
+
+        private void SetPullUps(uint mask, bool enable)
+        {
+            pullUpDisabled = enable ? pullUpDisabled & ~mask : pullUpDisabled | mask;
+            for(var i = 0; i < NumberOfPins; i++)
+            {
+                if((mask & (1u << i)) == 0 || (externallyDriven & (1u << i)) != 0)
+                {
+                    continue;
+                }
+                if((irqManager.PinDirection[i] & GPIOInterruptManager.Direction.Input) != 0)
+                {
+                    base.OnGPIO(i, enable);
+                }
+            }
+            irqManager.RefreshInterrupts();
         }
 
         public override void Reset()
@@ -75,6 +108,8 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
             lock(innerLock)
             {
                 base.Reset();
+                pullUpDisabled = 0;
+                externallyDriven = 0;
                 irqManager.Reset();
                 ResetDirection();
                 RegistersCollection.Reset();
@@ -269,16 +304,17 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                 .WithTaggedFlags("MDSR", 0, 32)
             ;
 
+            // pull-ups (enabled after reset: PUSR = 0); an input pin that nothing drives follows its pull-up
             Registers.PullUpDisable.Define(this)
-                .WithTaggedFlags("PUDR", 0, 32)
+                .WithValueField(0, 32, FieldMode.Write, writeCallback: (_, value) => SetPullUps((uint)value, false), name: "PUDR")
             ;
 
             Registers.PullUpEnable.Define(this)
-                .WithTaggedFlags("PUER", 0, 32)
+                .WithValueField(0, 32, FieldMode.Write, writeCallback: (_, value) => SetPullUps((uint)value, true), name: "PUER")
             ;
 
             Registers.PadPullUpStatus.Define(this)
-                .WithTaggedFlags("PUSR", 0, 32)
+                .WithValueField(0, 32, FieldMode.Read, valueProviderCallback: _ => pullUpDisabled, name: "PUSR")
             ;
 
             Registers.PeripheralSelect1.Define(this)
@@ -547,6 +583,8 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
         private IFlagRegisterField[] selectEdgeLevel;
         private IFlagRegisterField[] selectFallRiseLowHigh;
         private readonly GPIOInterruptManager irqManager;
+        private uint pullUpDisabled;
+        private uint externallyDriven;
         private readonly object innerLock;
 
         private const int NumberOfPins = 32;
