@@ -424,7 +424,9 @@ namespace Antmicro.Renode.Peripherals.DMA
 
                 while(blockNumberDataBytesFromSource.Value > 0)
                 {
-                    var response = IssueCopy(currentSourceAddress, currentDestinationAddress, toCopy,
+                    // BNDT counts bytes: one data beat moves toCopy of them
+                    var beat = (uint)Math.Min(toCopy, blockNumberDataBytesFromSource.Value);
+                    var response = IssueCopy(currentSourceAddress, currentDestinationAddress, beat,
                         sourceIncrementingBurst.Value, destinationIncrementingBurst.Value, sourceDataWidth.Value,
                         destinationDataWith.Value);
 
@@ -433,7 +435,7 @@ namespace Antmicro.Renode.Peripherals.DMA
                     destinationAddress.Value = response.WriteAddress.Value;
                     currentDestinationAddress = response.WriteAddress.Value;
 
-                    blockNumberDataBytesFromSource.Value -= 1;
+                    blockNumberDataBytesFromSource.Value -= beat;
                     HalfTransfer = blockNumberDataBytesFromSource.Value <= originalBlockNumberDataBytesFromSource / 2;
                     TransferComplete = blockNumberDataBytesFromSource.Value == 0;
                     Update();

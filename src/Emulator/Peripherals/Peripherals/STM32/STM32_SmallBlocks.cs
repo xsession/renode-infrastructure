@@ -16,14 +16,15 @@ using Antmicro.Renode.Time;
 namespace Antmicro.Renode.Peripherals.STM32
 {
     /// <summary>
-    /// STM32 window watchdog (WWDG): CR (T[6:0], WDGA), CFR (W[6:0], WDGTB, EWI), SR (EWIF). The 7-bit down-counter
+    /// STM32 window watchdog (WWDG): CR (T[6:0], WDGA), CFR (W[6:0], WDGTB at <c>timerBaseBit</c>, EWI), SR (EWIF). The 7-bit down-counter
     /// runs at PCLK / 4096 / 2^WDGTB (<see cref="PclkHz"/>); the early-wakeup interrupt fires at 0x40, a reset is
     /// requested when it passes 0x3F or when CR is written while the counter is above the window W.
     /// </summary>
     public class STM32_WWDG : IDoubleWordPeripheral, IKnownSize, ITimer
     {
-        public STM32_WWDG(IMachine machine, long pclkHz = 32000000, int prescalerShift = 0)
+        public STM32_WWDG(IMachine machine, long pclkHz = 32000000, int prescalerShift = 0, int timerBaseBit = 7)
         {
+            this.timerBaseBit = timerBaseBit; // WDGTB position in CFR: 7 (L0/L4/F4, 2 bits used), 11 (U5/H5, 3 bits)
             this.machine = machine;
             PclkHz = pclkHz;
             this.prescalerShift = prescalerShift;
@@ -72,7 +73,7 @@ namespace Antmicro.Renode.Peripherals.STM32
                 Schedule();
                 return;
             case 0x4:
-                cfr = value & 0x3FF;
+                cfr = value & 0x3FFF;
                 start = machine.ElapsedVirtualTime.TimeElapsed;
                 counter = Counter();
                 Schedule();
@@ -123,7 +124,7 @@ namespace Antmicro.Renode.Peripherals.STM32
 
         public long Size => 0x400;
 
-        private double TickSeconds() => 4096.0 * (1 << (int)(((cfr >> 7) & 0x7) + prescalerShift)) / PclkHz;
+        private double TickSeconds() => 4096.0 * (1 << (int)(((cfr >> timerBaseBit) & (timerBaseBit == 7 ? 0x3u : 0x7u)) + prescalerShift)) / PclkHz;
 
         private uint Counter()
         {
@@ -175,6 +176,7 @@ namespace Antmicro.Renode.Peripherals.STM32
 
         private readonly IMachine machine;
         private readonly int prescalerShift;
+        private readonly int timerBaseBit;
         private uint counter;
         private uint cfr;
         private bool enabled;
