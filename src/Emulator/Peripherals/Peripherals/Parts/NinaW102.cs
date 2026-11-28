@@ -32,13 +32,17 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// data to the sketch.</item>
     /// <item>NINA GPIOs (WiFiDrv::pinMode / digitalWrite / analogWrite, e.g. the MKR's RGB LED on 25-27):
     /// <see cref="PinValue"/>.</item>
+    /// <item>BLE (ArduinoBLE's HCI over SPI: BLE_BEGIN/END/AVAILABLE/PEEK/READ/WRITE) goes to <c>hci</c>, a
+    /// <see cref="BleController"/>.</item>
     /// </list>
     /// </summary>
     public class NinaW102 : ISPIPeripheral
     {
         public NinaW102(IMachine machine, IPinDriveSource csPort, int csPin, IGPIOReceiver ackPort, int ackPin,
-            IPinDriveSource resetPort = null, int resetPin = -1, bool resetInverted = false, IGPIOReceiver irqPort = null, int irqPin = -1)
+            IPinDriveSource resetPort = null, int resetPin = -1, bool resetInverted = false, IGPIOReceiver irqPort = null, int irqPin = -1,
+            IHciController hci = null)
         {
+            this.hci = hci;
             this.irqPort = irqPort;
             this.irqPin = irqPin;
             this.machine = machine;
@@ -171,7 +175,7 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         // ---- command parsing ----
 
-        private static readonly HashSet<byte> Len16Commands = new HashSet<byte> { 0x44, 0x45, 0x46 };
+        private static readonly HashSet<byte> Len16Commands = new HashSet<byte> { 0x44, 0x45, 0x46, 0x4F };
 
         private void Process()
         {
@@ -424,6 +428,39 @@ namespace Antmicro.Renode.Peripherals.Parts
                 return One(0);
             case 0x54:      // GET_ANALOG_READ
                 return One(U16(0));
+            case 0x4A:      // BLE_BEGIN (0 = success)
+            case 0x4B:      // BLE_END
+                hciStream.Clear();
+                return One(hci != null ? (byte)0 : (byte)1);
+            case 0x4C:      // BLE_AVAILABLE
+                PollHci();
+                return One(U16(hciStream.Count));
+            case 0x4D:      // BLE_PEEK (length)
+            case 0x4E:      // BLE_READ (length)
+            {
+                PollHci();
+                var want = a.Count > 0 && a[0].Length >= 2 ? a[0][0] | a[0][1] << 8 : 1;
+                var n = Math.Min(want, hciStream.Count);
+                var data = hciStream.Take(n).ToArray();
+                if(cmd == 0x4E)
+                {
+                    hciStream.RemoveRange(0, n);
+                }
+                len16 = true;
+                return One(data);
+            }
+            case 0x4F:      // BLE_WRITE (data)
+            {
+                var data = a.Count > 0 ? a[0] : new byte[0];
+                if(hci != null)
+                {
+                    foreach(var p in h4.Feed(data))
+                    {
+                        hci.WritePacket(p);
+                    }
+                }
+                return One(U16(data.Length));
+            }
             case 0x5E:      // GET_FW_VERSION_U32
             {
                 var v = FirmwareVersion.Split('.').Select(int.Parse).ToArray();
@@ -432,6 +469,15 @@ namespace Antmicro.Renode.Peripherals.Parts
             }
             this.Log(LogLevel.Debug, "unhandled command 0x{0:X2}", cmd);
             return One(0);
+        }
+
+        private void PollHci()
+        {
+            byte[] p;
+            while(hci != null && (p = hci.ReadPacket()) != null)
+            {
+                hciStream.AddRange(p);
+            }
         }
 
         private string[] Scanned(List<byte[]> a)
@@ -496,6 +542,9 @@ namespace Antmicro.Renode.Peripherals.Parts
         private readonly int csPin;
         private readonly IGPIOReceiver ackPort;
         private readonly IGPIOReceiver irqPort;
+        private readonly IHciController hci;
+        private readonly H4Assembler h4 = new H4Assembler();
+        private readonly List<byte> hciStream = new List<byte>();
         private readonly int irqPin;
         private readonly int ackPin;
         private readonly IPinDriveSource resetPort;

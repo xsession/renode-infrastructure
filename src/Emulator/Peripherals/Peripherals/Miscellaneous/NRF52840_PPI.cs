@@ -254,7 +254,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(taskEndpoint[id] != 0)
             {
                 this.Log(LogLevel.Noisy, "Received an event on channel {0} from 0x{1:X}. Triggering task at 0x{2:X}", id, eventEndpoint[id], taskEndpoint[id]);
-                machine.LocalTimeSource.ExecuteInNearestSyncedState(_ => sysbus.WriteDoubleWord(taskEndpoint[id], 1));
+                Trigger(taskEndpoint[id]);
             }
             else
             {
@@ -263,8 +263,21 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             if(forkEndpoint[id] != 0)
             {
                 this.Log(LogLevel.Noisy, "Received an event on channel {0} from 0x{1:X}. Triggering fork task at 0x{2:X}", id, eventEndpoint[id], forkEndpoint[id]);
-                machine.LocalTimeSource.ExecuteInNearestSyncedState(_ => sysbus.WriteDoubleWord(forkEndpoint[id], 1));
+                Trigger(forkEndpoint[id]);
             }
+        }
+
+        // the task runs at the event's instant when the event comes from emulation (a CPU access or a synced timer
+        // callback), so a capture triggered by an event is in place before the event's interrupt handler reads it
+        // (Cordio's link layer captures RADIO PAYLOAD into TIMER0 CC[2] and computes the inter-frame space from it)
+        private void Trigger(uint address)
+        {
+            if(machine.LocalTimeSource.IsOnSyncPhaseThread || sysbus.TryGetCurrentCPU(out _))
+            {
+                sysbus.WriteDoubleWord(address, 1);
+                return;
+            }
+            machine.LocalTimeSource.ExecuteInNearestSyncedState(_ => sysbus.WriteDoubleWord(address, 1));
         }
 
         private IFlagRegisterField[] channelEnabled = new IFlagRegisterField[Channels];

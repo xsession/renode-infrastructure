@@ -26,7 +26,7 @@ namespace Antmicro.Renode.Peripherals.AVR
     /// </list>
     /// <see cref="PinChanged"/> reports changes of the pin level as the PINx register reads it.
     /// </summary>
-    public class AVR_Port : IBytePeripheral, IKnownSize, INumberedGPIOOutput, IGPIOReceiver,
+    public class AVR_Port : IBytePeripheral, IKnownSize, INumberedGPIOOutput, IGPIOReceiver, IPinDriveSource,
         IRegisterablePeripheral<IGPIOReceiver, NumberRegistrationPoint<int>>, IRegisterablePeripheral<IGPIOSender, NumberRegistrationPoint<int>>
     {
         public AVR_Port(IMachine machine, int width = 8)
@@ -69,6 +69,16 @@ namespace Antmicro.Renode.Peripherals.AVR
 
         /// <summary>(pin, level): the level read in PINx changed.</summary>
         public event Action<int, bool> PinChanged;
+
+        /// <summary>A pin's drive (direction, output level or override) changed: see <see cref="PinDrive"/>.</summary>
+        public event Action DriveChanged;
+
+        /// <summary>+1 when the MCU drives the pin high, -1 low, 0 when it does not drive it.</summary>
+        public int PinDrive(int pin)
+        {
+            var d = pin >= 0 && pin < width ? Drive(pin) : null;
+            return d == true ? 1 : d == false ? -1 : 0;
+        }
 
         /// <summary>MCUCR.PUD: all pull-ups disabled.</summary>
         public bool PullUpsDisabled
@@ -265,8 +275,13 @@ namespace Antmicro.Renode.Peripherals.AVR
                     Connections[8 + i].Set((pullsLow & bit) == 0);
                 }
             }
+            var driveChanged = driveHigh != lastDriveHigh || pullsLow != lastPullsLow;
             lastDriveHigh = driveHigh;
             lastPullsLow = pullsLow;
+            if(driveChanged && !force)
+            {
+                DriveChanged?.Invoke();
+            }
             var levels = Levels();
             var changed = (byte)(levels ^ lastLevels);
             lastLevels = levels;

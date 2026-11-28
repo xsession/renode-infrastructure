@@ -384,7 +384,7 @@ namespace Antmicro.Renode.Peripherals.RP2040
         }
 
         // pins as the machine being stepped sees them (fast PWM pins evaluated at the step's time)
-        private uint Inputs => gpio == null ? 0 : gpio.FastPins == 0 ? gpio.Inputs : gpio.InputsAt((inTick ? stepTime : NowCycles()) / SysHz);
+        private uint Inputs => gpio == null ? 0 : gpio.TimedPins == 0 ? gpio.Inputs : gpio.InputsAt((inTick ? stepTime : NowCycles()) / SysHz);
 
         private void WritePins(int baseIdx, int count, uint data, bool dirs)
         {
@@ -924,10 +924,10 @@ namespace Antmicro.Renode.Peripherals.RP2040
 
             private void BlockOnPin(int pin)
             {
-                // a pin this block drives may change from another machine's step, a fast PWM pin changes without
-                // events: keep polling those
+                // a pin this block drives may change from another machine's step, a fast PWM pin or a timed input
+                // source changes without events: keep polling those
                 if(pio.gpio != null && (((pio.padOe & (1u << pin)) != 0 && pio.gpio.FunctionOf(pin) == 6 + pio.index) ||
-                    (pio.gpio.FastPins & (1u << pin)) != 0))
+                    (pio.gpio.TimedPins & (1u << pin)) != 0))
                 {
                     return;
                 }

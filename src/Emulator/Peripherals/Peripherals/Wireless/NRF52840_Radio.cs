@@ -47,7 +47,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
 
         public void ReceiveFrame(byte[] frame, IRadio sender)
         {
-            if(radioState != State.RxIdle)
+            if(radioState != State.RxIdle && radioState != State.Rx)
             {
                 rxBuffer.Enqueue(new KeyValuePair<byte[], IRadio>(frame, sender));
                 return;
@@ -88,6 +88,22 @@ namespace Antmicro.Renode.Peripherals.Wireless
         public GPIO IRQ { get; }
 
         public event Action<IRadio, byte[]> FrameSent;
+
+        /// <summary>The receiver started (START in RX) with no packet waiting: a listener may call
+        /// <see cref="ReceiveFrame"/> now.</summary>
+        public event Action<NRF52840_Radio> RxStarted;
+
+        /// <summary>The access address the receiver listens on (BASE0/PREFIX0 for logical address 0).</summary>
+        public uint AccessAddress
+        {
+            get
+            {
+                var data = new byte[5];
+                FillCurrentAddress(data, 0, 0);
+                var len = (int)baseAddressLength.Value + 1;
+                return len >= 4 ? BitConverter.ToUInt32(data, 0) : 0;
+            }
+        }
 
         public event Action<uint> EventTriggered;
 
@@ -320,7 +336,7 @@ namespace Antmicro.Renode.Peripherals.Wireless
         {
             radioState = State.Disabled;
             SetEvent(Events.Disabled);
-            LogUnhandledShort(shorts.DisabledRSSIStop, nameof(shorts.DisabledRSSIStop));
+            // DISABLED_RSSISTOP: RSSI sampling is instant here, nothing to stop
             LogUnhandledShort(shorts.DisabledRxEnable, nameof(shorts.DisabledRxEnable));
             LogUnhandledShort(shorts.DisabledTxEnable, nameof(shorts.DisabledTxEnable));
         }
@@ -387,14 +403,23 @@ namespace Antmicro.Renode.Peripherals.Wireless
             // common task for both reception and transmission
             if(radioState == State.TxIdle)
             {
+                // transmitting: STATE reads TX until the packet ends
+                radioState = State.Tx;
                 SendPacket();
             }
-            else if(radioState == State.RxIdle)
+            else if(radioState == State.RxIdle || radioState == State.Rx)
             {
+                // listening: STATE reads RX until the packet ends (a link layer checks this after READY->START)
+                radioState = State.Rx;
                 // Can only receive one packet per enable
                 if(rxBuffer.TryDequeue(out var pair))
                 {
                     ReceiveFrame(pair.Key, pair.Value);
+                }
+                else
+                {
+                    // a peer that answers on demand (an emulated BLE device) may hand its packet in now
+                    RxStarted?.Invoke(this);
                 }
             }
             else
@@ -429,17 +454,15 @@ namespace Antmicro.Renode.Peripherals.Wireless
                 this.Log(LogLevel.Noisy, "Header length difference between onAir={0} and inRam={1}", headerLengthInAir, headerLengthInRAM);
             }
 
-            var data = new byte[addressLength + headerLengthInRAM + (uint)maxPacketLength.Value];
+            // MAXLEN limits what is received; a transmitted packet is as long as its LENGTH field says (Cordio's BLE
+            // link layer leaves MAXLEN at 0 while transmitting)
+            var header = new byte[headerLengthInRAM];
+            sysbus.ReadBytes(dataAddress, headerLengthInRAM, header, 0);
+            var payloadLength = header[(uint)s0Length.Value];
+            var data = new byte[addressLength + headerLengthInRAM + payloadLength];
             FillCurrentAddress(data, 0, (uint)txAddress.Value);
-
-            sysbus.ReadBytes(dataAddress, headerLengthInRAM, data, addressLength);
+            Array.Copy(header, 0, data, addressLength, headerLengthInRAM);
             this.Log(LogLevel.Noisy, "Header: {0} S0 {1} Length {2} S1 {3} s1inc {4}", Misc.PrettyPrintCollectionHex(data), s0Length.Value, lengthFieldLength.Value, s1Length.Value, s1Include.Value);
-            var payloadLength = data[addressLength + (uint)s0Length.Value];
-            if(payloadLength > maxPacketLength.Value)
-            {
-                this.Log(LogLevel.Error, "Payload length ({0}) longer than the max packet length ({1}), trimming...", payloadLength, maxPacketLength.Value);
-                payloadLength = (byte)maxPacketLength.Value;
-            }
             sysbus.ReadBytes((ulong)(dataAddress + headerLengthInRAM), payloadLength, data, addressLength + headerLengthInAir);
             this.Log(LogLevel.Noisy, "Data: {0} Maxlen {1} statlen {2}", Misc.PrettyPrintCollectionHex(data), maxPacketLength.Value, staticLength.Value);
 
@@ -500,6 +523,14 @@ namespace Antmicro.Renode.Peripherals.Wireless
             // seem important
             timeSource.ExecuteInSyncedState(_ =>
             {
+                if(radioState == State.Rx)
+                {
+                    radioState = State.RxIdle;
+                }
+                else if(radioState == State.Tx)
+                {
+                    radioState = State.TxIdle;
+                }
                 SetEvent(Events.Payload);
                 SetEvent(Events.End);
                 SetEvent(Events.CRCOk);

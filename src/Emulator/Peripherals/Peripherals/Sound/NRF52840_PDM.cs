@@ -6,6 +6,7 @@
 //
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 
 using Antmicro.Renode.Core;
@@ -84,6 +85,33 @@ namespace Antmicro.Renode.Peripherals.Sound
         public long Size => 0x1000;
 
         public event Action<uint> EventTriggered;
+
+        /// <summary>Tone a channel without an input file (<see cref="SetInputFile"/>) hears: frequency in Hz.</summary>
+        public double ToneFrequency { get; set; } = 1000;
+
+        /// <summary>Peak of that tone in 16-bit PCM units (0: silence).</summary>
+        public int ToneAmplitude { get; set; }
+
+        // samples from the channel's input file, or the tone generator (s16 in the low half, as the decoder gives them)
+        private IEnumerable<uint> Samples(PCMDecoder decoder, uint count, ref ulong phase)
+        {
+            if(decoder != null)
+            {
+                return decoder.GetSamplesByCount(count);
+            }
+            var result = new uint[count];
+            var rate = Math.Max(1u, sampleFrequency);
+            for(var i = 0u; i < count; i++)
+            {
+                var v = (short)Math.Round(Math.Max(-32768, Math.Min(32767, ToneAmplitude * Math.Sin(2 * Math.PI * ToneFrequency * phase / rate))));
+                // the file path stores big-endian words that InputSamples byte-swaps back
+                result[i] = Misc.SwapBytesUShort((ushort)v);
+                phase++;
+            }
+            return result;
+        }
+
+        private ulong phaseLeft, phaseRight;
 
         private void UpdateInterrupts()
         {
@@ -164,7 +192,7 @@ namespace Antmicro.Renode.Peripherals.Sound
             switch(numberOfChannels)
             {
             case 1:
-                var samples = decoderLeft.GetSamplesByCount(samplesCount);
+                var samples = Samples(decoderLeft, samplesCount, ref phaseLeft);
 
                 var index = 1u;
                 ushort prev = 0;
@@ -191,8 +219,8 @@ namespace Antmicro.Renode.Peripherals.Sound
 
                 break;
             case 2:
-                var samplesLeft  = decoderLeft.GetSamplesByCount(samplesCount / 2).ToArray();
-                var samplesRight = decoderRight.GetSamplesByCount(samplesCount / 2).ToArray();
+                var samplesLeft  = Samples(decoderLeft, samplesCount / 2, ref phaseLeft).ToArray();
+                var samplesRight = Samples(decoderRight, samplesCount / 2, ref phaseRight).ToArray();
 
                 if(samplesLeft.Length != samplesRight.Length)
                 {
@@ -393,10 +421,9 @@ namespace Antmicro.Renode.Peripherals.Sound
                 return;
             }
 
-            if(inputFileLeft == "" || (numberOfChannels == 2 && inputFileRight == ""))
+            if(decoderLeft == null || (numberOfChannels == 2 && decoderRight == null))
             {
-                this.Log(LogLevel.Error, "Trying to start reception with not enough input files - please set input using `SetinputFile`. Aborting.");
-                return;
+                this.Log(LogLevel.Debug, "No input file for a channel: it hears the tone generator ({0} Hz, amplitude {1})", ToneFrequency, ToneAmplitude);
             }
 
             StartPDMThread();

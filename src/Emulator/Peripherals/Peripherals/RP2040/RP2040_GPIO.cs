@@ -174,33 +174,72 @@ namespace Antmicro.Renode.Peripherals.RP2040
 
         /// <summary>Pins whose level changes too fast to be drawn as edges (fast PWM): their level at a given
         /// time comes from <see cref="FastLevel"/>.</summary>
-        public uint FastPins { get; set; }
+        public uint FastPins
+        {
+            get => fastPins;
+            set
+            {
+                fastPins = value;
+                TimedPins = value | inputSources.Keys.Aggregate(0u, (m, p) => m | 1u << p);
+            }
+        }
+
+        private uint fastPins;
         public Func<int, double, bool?> FastLevel { get; set; }
 
-        /// <summary>Inputs at time <paramref name="t"/> (seconds): <see cref="Inputs"/> with fast pins evaluated at t.</summary>
+        /// <summary>Attach a time-varying input (a PDM microphone's bit stream, ...): <paramref name="source"/> gives
+        /// the level of <paramref name="pin"/> at a time in seconds whenever a peripheral samples the pin (PIO IN, WAIT),
+        /// while the MCU does not drive it. Null detaches.</summary>
+        public void AttachInputSource(int pin, Func<double, bool> source)
+        {
+            if(source == null)
+            {
+                inputSources.Remove(pin);
+            }
+            else
+            {
+                inputSources[pin] = source;
+            }
+            TimedPins = FastPins | inputSources.Keys.Aggregate(0u, (m, p) => m | 1u << p);
+        }
+
+        /// <summary>Pins whose level must be asked for at the sampling time (<see cref="InputsAt"/>).</summary>
+        public uint TimedPins { get; private set; }
+
+        /// <summary>Inputs at time <paramref name="t"/> (seconds): <see cref="Inputs"/> with fast pins and attached
+        /// input sources evaluated at t.</summary>
         public uint InputsAt(double t)
         {
             var v = inputs;
             var fast = FastPins;
-            if(fast == 0 || FastLevel == null)
+            if(fast != 0 && FastLevel != null)
             {
-                return v;
-            }
-            for(var pin = 0; pin < Pins; pin++)
-            {
-                var b = 1u << pin;
-                if((fast & b) == 0 || FunctionOf(pin) != 4 || (oes & b) == 0)
+                for(var pin = 0; pin < Pins; pin++)
                 {
-                    continue;
+                    var b = 1u << pin;
+                    if((fast & b) == 0 || FunctionOf(pin) != 4 || (oes & b) == 0)
+                    {
+                        continue;
+                    }
+                    var l = FastLevel(pin, t);
+                    if(l.HasValue)
+                    {
+                        v = l.Value ? v | b : v & ~b;
+                    }
                 }
-                var l = FastLevel(pin, t);
-                if(l.HasValue)
+            }
+            foreach(var kv in inputSources)
+            {
+                var b = 1u << kv.Key;
+                if((oes & b) == 0)
                 {
-                    v = l.Value ? v | b : v & ~b;
+                    v = kv.Value(t) ? v | b : v & ~b;
                 }
             }
             return v;
         }
+
+        private readonly Dictionary<int, Func<double, bool>> inputSources = new Dictionary<int, Func<double, bool>>();
 
         /// <summary>Levels on the pads (for the outside world).</summary>
         public uint PadLevels => padLevels;

@@ -122,7 +122,7 @@ namespace Antmicro.Renode.Peripherals.SCI
 
         public IEnumerable<NumberRegistrationPoint<int>> GetRegistrationPoints(II2CPeripheral peripheral) => i2cContainer.GetRegistrationPoints(peripheral);
 
-        public bool IsDataReadyFIFO { get => (ulong)receiveQueue.Count < receiveFIFOTriggerCount.Value; }
+        public bool IsDataReadyFIFO { get => receiveQueue.Count > 0 && (ulong)receiveQueue.Count < receiveFIFOTriggerCount.Value; }
 
         public bool IsReceiveFIFOFull { get => (ulong)receiveQueue.Count >= receiveFIFOTriggerCount.Value; }
 
@@ -172,7 +172,9 @@ namespace Antmicro.Renode.Peripherals.SCI
                 UpdateInterruptsInIICMode();
                 return;
             }
-            var rxState = receiveInterruptEnabled.Value && (fifoMode ? IsReceiveFIFOFull : IsReceiveDataFull);
+            // in FIFO mode fewer bytes than the trigger level are reported by the data-ready timeout (DR, 1.5 frames
+            // after the last one on the chip): here at once, so a short answer is not left in the FIFO
+            var rxState = receiveInterruptEnabled.Value && (fifoMode ? receiveQueue.Count > 0 : IsReceiveDataFull);
             var txState = transmitInterruptEnabled.Value && (fifoMode ? transmitFIFOEmpty.Value : true);
             var teState = transmitEndInterruptEnabled.Value;
 
@@ -433,8 +435,15 @@ namespace Antmicro.Renode.Peripherals.SCI
                     .WithTaggedFlag("FER", 4)
                     .WithTaggedFlag("ORER", 5)
                     .WithFlag(6, FieldMode.Read, valueProviderCallback: _ => IsReceiveFIFOFull, name: "RDF")
-                    .WithFlag(7, out transmitFIFOEmpty, FieldMode.Read | FieldMode.WriteZeroToClear, name: "TDFE")
-                    .WithReservedBits(8, 8);
+                    // data leave the transmit FIFO at once, so it is always empty: TDFE reads 1 even after the driver
+                    // cleared it, and a clear with TIE still set raises the next TXI (FSP fills 16 bytes per TXI)
+                    .WithFlag(7, out transmitFIFOEmpty, FieldMode.Read | FieldMode.WriteZeroToClear, valueProviderCallback: _ => true, name: "TDFE")
+                    .WithReservedBits(8, 8)
+                    .WithWriteCallback((_, __) =>
+                    {
+                        transmitFIFOEmpty.Value = true;
+                        UpdateInterrupts();
+                    });
             }
 
             // Smart Card, Non-manchester

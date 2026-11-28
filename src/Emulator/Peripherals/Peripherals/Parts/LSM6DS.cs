@@ -6,11 +6,12 @@ using System;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Peripherals.I2C;
+using Antmicro.Renode.Peripherals.SPI;
 
 namespace Antmicro.Renode.Peripherals.Parts
 {
     /// <summary>
-    /// ST LSM6DS-family 6-axis IMU on I2C at 0x6A (SA0 low) or 0x6B: <c>model</c> "LSM6DSOX" (Nano RP2040 Connect,
+    /// ST LSM6DS-family 6-axis IMU on I2C at 0x6A (SA0 low) or 0x6B, or on SPI (Uno WiFi Rev2): <c>model</c> "LSM6DSOX" (Nano RP2040 Connect,
     /// WHO_AM_I 0x6C), "LSM6DS3" (Nano 33 IoT, 0x69), "LSM6DSL" (0x6A) or "LSM6DSO" (0x6C). The register map the
     /// three share: WHO_AM_I 0F, CTRL1_XL 10 (ODR_XL, FS_XL ±2/16/4/8 g), CTRL2_G 11 (ODR_G, FS_G 250-2000 dps,
     /// FS_125), CTRL3_C 12 (BOOT, BDU, IF_INC: register auto-increment, on after reset; SW_RESET self-clears),
@@ -20,7 +21,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// LSM6DS3); a sensor powered down (ODR 0) reads 0. Other registers (FIFO, interrupts, embedded functions) are
     /// storage.
     /// </summary>
-    public class LSM6DS : II2CPeripheral
+    public class LSM6DS : II2CPeripheral, ISPIPeripheral
     {
         public LSM6DS(IMachine machine, string model = "LSM6DSOX")
         {
@@ -83,8 +84,31 @@ namespace Antmicro.Renode.Peripherals.Parts
             return r;
         }
 
+        /// <summary>SPI (4-wire, as on the Uno WiFi Rev2): the first byte is the register address with bit 7 set for a
+        /// read; the following bytes are read or written with the address advancing as over I2C.</summary>
+        public byte Transmit(byte data)
+        {
+            if(!spiAddressed)
+            {
+                spiAddressed = true;
+                spiRead = (data & 0x80) != 0;
+                pointer = (byte)(data & 0x7F);
+                return 0xFF;
+            }
+            if(spiRead)
+            {
+                var r = ReadRegister(pointer);
+                Next();
+                return r;
+            }
+            WriteRegister(pointer, data);
+            Next();
+            return 0xFF;
+        }
+
         public void FinishTransmission()
         {
+            spiAddressed = false;
         }
 
         private void Next()
@@ -195,5 +219,6 @@ namespace Antmicro.Renode.Peripherals.Parts
         private readonly byte[] regs = new byte[256];
         private readonly byte[] sample = new byte[14];
         private byte pointer;
+        private bool spiAddressed, spiRead;
     }
 }
