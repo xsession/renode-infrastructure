@@ -38,6 +38,7 @@ namespace Antmicro.Renode.Peripherals.STM32
         public override void Reset()
         {
             base.Reset();
+            weekdayOffset = 0;
             token++;
             wakeupToken++;
             calendar = new DateTime(2000, 1, 1);
@@ -96,6 +97,8 @@ namespace Antmicro.Renode.Peripherals.STM32
 
         private static int FromBcd(uint v) => (int)(((v >> 4) & 0xF) * 10 + (v & 0xF));
 
+        private int weekdayOffset;
+
         private void SetCalendar(DateTime t)
         {
             calendar = t;
@@ -115,10 +118,15 @@ namespace Antmicro.Renode.Peripherals.STM32
             return (pm ? 1u << 22 : 0) | ToBcd(hours) << 16 | ToBcd(n.Minute) << 8 | ToBcd(n.Second);
         }
 
+        private static int IsoWeekday(DateTime t) => t.DayOfWeek == DayOfWeek.Sunday ? 7 : (int)t.DayOfWeek;
+
+        // WDU as the software wrote it (the RTC counts it on without checking it against the date)
+        private int Weekday(DateTime t) => ((IsoWeekday(t) - 1 + weekdayOffset) % 7 + 7) % 7 + 1;
+
         private uint DateRegister()
         {
             var n = Now;
-            var weekday = n.DayOfWeek == DayOfWeek.Sunday ? 7 : (int)n.DayOfWeek;
+            var weekday = Weekday(n);
             return ToBcd(n.Year % 100) << 16 | (uint)weekday << 13 | ToBcd(n.Month) << 8 | ToBcd(n.Day);
         }
 
@@ -157,6 +165,8 @@ namespace Antmicro.Renode.Peripherals.STM32
             var day = Math.Max(1, Math.Min(DateTime.DaysInMonth(year, month), FromBcd(value & 0x3F)));
             var c = calendar;
             calendar = new DateTime(year, month, day, c.Hour, c.Minute, c.Second);
+            var written = (int)((value >> 13) & 0x7);
+            weekdayOffset = written == 0 ? 0 : written - IsoWeekday(calendar);
         }
 
         private bool AlarmMatches(uint alarm)
@@ -187,8 +197,7 @@ namespace Antmicro.Renode.Peripherals.STM32
                 var value = FromBcd((alarm >> 24) & 0x3F);
                 if((alarm & (1u << 30)) != 0)
                 {
-                    var weekday = n.DayOfWeek == DayOfWeek.Sunday ? 7 : (int)n.DayOfWeek;
-                    if((alarm >> 24 & 0xF) != weekday)
+                    if((alarm >> 24 & 0xF) != Weekday(n))
                     {
                         return false;
                     }

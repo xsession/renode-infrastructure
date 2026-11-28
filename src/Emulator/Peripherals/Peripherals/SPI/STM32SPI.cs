@@ -178,6 +178,9 @@ namespace Antmicro.Renode.Peripherals.SPI
             Update();
         }
 
+        // the L5 and the F0/F3/G0 SPI (series F0, G0) have the 4-byte FIFO with DS and FRXTH
+        private bool HasFifo => series == STM32Series.L5 || series == STM32Series.F0 || series == STM32Series.G0;
+
         private void Update()
         {
             var rxBufferNotEmptyInterruptFlag = IsRxBufferNotEmpty() && rxBufferNotEmptyInterruptEnable.Value;
@@ -191,7 +194,7 @@ namespace Antmicro.Renode.Peripherals.SPI
 
         private bool IsRxBufferNotEmpty()
         {
-            if(series == STM32Series.L5 && !fifoReceptionThreshold.Value)
+            if(HasFifo && !fifoReceptionThreshold.Value)
             {
                 return receiveBuffer.Count >= 2;
             }
@@ -249,7 +252,7 @@ namespace Antmicro.Renode.Peripherals.SPI
                     DMASend.Set(value);
                 }, name: "TXDMAEN")
                 .WithTaggedFlag("SSOE", 2)
-                .If(series == STM32Series.L5)
+                .If(HasFifo)
                     .Then(reg => reg
                           .WithFlag(3, name: "NSSP") // Physical
                     )
@@ -260,7 +263,7 @@ namespace Antmicro.Renode.Peripherals.SPI
                 .WithFlag(5, out errorInterruptEnable, name: "ERRIE")
                 .WithFlag(6, out rxBufferNotEmptyInterruptEnable, name: "RXNEIE")
                 .WithFlag(7, out txBufferEmptyInterruptEnable, name: "TXEIE")
-                .If(series == STM32Series.L5)
+                .If(HasFifo)
                     .Then(reg => reg
                           .WithValueField(8, 4, writeCallback: (_, dataSizeBits) =>
                           {

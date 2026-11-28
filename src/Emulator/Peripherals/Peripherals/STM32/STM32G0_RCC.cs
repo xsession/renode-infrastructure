@@ -1,0 +1,288 @@
+//
+// Copyright (c) 2026 embeddyn contributors
+//
+// This file is licensed under the MIT License.
+// Full license text is available in 'licenses/MIT.txt'.
+//
+using Antmicro.Renode.Core;
+using Antmicro.Renode.Core.Structure.Registers;
+using Antmicro.Renode.Logging;
+using Antmicro.Renode.Peripherals.Timers;
+
+namespace Antmicro.Renode.Peripherals.STM32
+{
+    /// <summary>
+    /// STM32G0 reset and clock control (RM0444 §5). HSI16, HSE, LSI, LSE and the PLL report ready as soon as they are
+    /// switched on; SWS follows SW. SYSCLK (HSISYS = HSI16 / 2^HSIDIV, HSE, PLLRCLK = input / (PLLM+1) * PLLN /
+    /// (PLLR+1) with HSI16 or HSE as input, LSI, LSE), HCLK (HPRE) and PCLK (PPRE) drive what is given:
+    /// <c>systick</c> (HCLK) and <c>timers</c> (twice PCLK when the prescaler is not 1). CIER/CIFR/CICR ready flags
+    /// raise <see cref="IRQ"/> (the RCC vector). The reset, enable and sleep-enable registers, CCIPR/CCIPR2, BDCR and
+    /// CSR (with the reset flags) are kept for the software.
+    /// </summary>
+    public class STM32G0_RCC : BasicDoubleWordPeripheral, IKnownSize
+    {
+        public STM32G0_RCC(IMachine machine, IHasFrequency systick = null, ITimer[] timers = null, long hseFrequency = 8000000,
+            long lseFrequency = 32768, long lsiFrequency = 32000) : base(machine)
+        {
+            this.systick = systick;
+            this.timers = timers ?? new ITimer[0];
+            HseFrequency = hseFrequency;
+            LseFrequency = lseFrequency;
+            LsiFrequency = lsiFrequency;
+            DefineRegisters();
+            Reset();
+        }
+
+        public override void Reset()
+        {
+            base.Reset();
+            interruptFlags = 0;
+            ResetFlags = 0x0C;
+            IRQ.Unset();
+            UpdateClocks();
+        }
+
+        public long Size => 0x400;
+
+        public GPIO IRQ { get; } = new GPIO();
+
+        public long HseFrequency { get; set; }
+
+        public long LseFrequency { get; set; }
+
+        public long LsiFrequency { get; set; }
+
+        /// <summary>CSR bits 31..25 (LPWR, WWDG, IWDG, SFT, PWR, PIN, OBL reset flags), shifted down by 25.</summary>
+        public uint ResetFlags { get; set; }
+
+        public long SystemClock
+        {
+            get
+            {
+                switch(sw.Value)
+                {
+                case 1:
+                    return HseFrequency;
+                case 2:
+                    return PllR;
+                case 3:
+                    return LsiFrequency;
+                case 4:
+                    return LseFrequency;
+                default:
+                    return 16000000 >> (int)hsiDiv.Value;
+                }
+            }
+        }
+
+        public long Hclk => SystemClock >> AhbShift((int)hpre.Value);
+
+        public long Pclk => Hclk >> ApbShift((int)ppre.Value);
+
+        private long PllInput
+        {
+            get
+            {
+                switch(pllSource.Value)
+                {
+                case 2:
+                    return 16000000;
+                case 3:
+                    return HseFrequency;
+                default:
+                    return 0;
+                }
+            }
+        }
+
+        private long PllR => PllInput / ((long)pllM.Value + 1) * (long)pllN.Value / ((long)pllR.Value + 1);
+
+        private static int AhbShift(int value) => (value & 8) == 0 ? 0 : new[] { 1, 2, 3, 4, 6, 7, 8, 9 }[value & 7];
+
+        private static int ApbShift(int value) => (value & 4) == 0 ? 0 : (value & 3) + 1;
+
+        private void UpdateClocks()
+        {
+            if(sw == null)
+            {
+                return;
+            }
+            if(systick != null)
+            {
+                systick.Frequency = (ulong)Hclk;
+            }
+            var timerClock = ApbShift((int)ppre.Value) == 0 ? Pclk : 2 * Pclk;
+            foreach(var timer in timers)
+            {
+                timer.Frequency = (ulong)timerClock;
+            }
+            this.Log(LogLevel.Debug, "SYSCLK {0} Hz, HCLK {1} Hz, PCLK {2} Hz", SystemClock, Hclk, Pclk);
+        }
+
+        private static bool TurnedOn(uint oldValue, uint value, int bit) => ((value & ~oldValue) & (1u << bit)) != 0;
+
+        private void SetReadyFlag(int flag)
+        {
+            if(((interruptEnable.Value >> flag) & 1) == 0)
+            {
+                return;
+            }
+            interruptFlags |= 1u << flag;
+            IRQ.Set(true);
+        }
+
+        private void DefineRegisters()
+        {
+            Registers.Control.Define(this, 0x500)
+                .WithReservedBits(0, 8)
+                .WithFlag(8, out var hsiOn, name: "HSION")
+                .WithFlag(9, name: "HSIKERON")
+                .WithFlag(10, FieldMode.Read, valueProviderCallback: _ => hsiOn.Value, name: "HSIRDY")
+                .WithValueField(11, 3, out hsiDiv, name: "HSIDIV")
+                .WithReservedBits(14, 2)
+                .WithFlag(16, out var hseOn, name: "HSEON")
+                .WithFlag(17, FieldMode.Read, valueProviderCallback: _ => hseOn.Value, name: "HSERDY")
+                .WithFlag(18, name: "HSEBYP")
+                .WithFlag(19, name: "CSSON")
+                .WithReservedBits(20, 4)
+                .WithFlag(24, out var pllOn, name: "PLLON")
+                .WithFlag(25, FieldMode.Read, valueProviderCallback: _ => pllOn.Value, name: "PLLRDY")
+                .WithReservedBits(26, 6)
+                .WithWriteCallback((oldValue, value) =>
+                {
+                    // HSI16, HSE, PLL -> CIFR HSIRDYF (3), HSERDYF (4), PLLRDYF (5)
+                    foreach(var (bit, flag) in new[] { (8, 3), (16, 4), (24, 5) })
+                    {
+                        if(TurnedOn(oldValue, value, bit))
+                        {
+                            SetReadyFlag(flag);
+                        }
+                    }
+                    UpdateClocks();
+                });
+
+            Registers.InternalClockSourcesCalibration.Define(this, 0x4000)
+                .WithValueField(0, 8, FieldMode.Read, valueProviderCallback: _ => 0x40, name: "HSICAL")
+                .WithValueField(8, 7, name: "HSITRIM")
+                .WithReservedBits(15, 17);
+
+            Registers.Configuration.Define(this)
+                .WithValueField(0, 3, out sw, name: "SW")
+                .WithValueField(3, 3, FieldMode.Read, valueProviderCallback: _ => sw.Value, name: "SWS")
+                .WithReservedBits(6, 2)
+                .WithValueField(8, 4, out hpre, name: "HPRE")
+                .WithValueField(12, 3, out ppre, name: "PPRE")
+                .WithReservedBits(15, 9)
+                .WithValueField(24, 4, name: "MCOSEL")
+                .WithValueField(28, 4, name: "MCOPRE")
+                .WithWriteCallback((_, __) => UpdateClocks());
+
+            Registers.PllConfiguration.Define(this, 0x1000)
+                .WithValueField(0, 2, out pllSource, name: "PLLSRC")
+                .WithReservedBits(2, 2)
+                .WithValueField(4, 3, out pllM, name: "PLLM")
+                .WithReservedBits(7, 1)
+                .WithValueField(8, 7, out pllN, name: "PLLN")
+                .WithReservedBits(15, 1)
+                .WithFlag(16, name: "PLLPEN")
+                .WithValueField(17, 5, name: "PLLP")
+                .WithReservedBits(22, 2)
+                .WithFlag(24, name: "PLLQEN")
+                .WithValueField(25, 3, name: "PLLQ")
+                .WithFlag(28, name: "PLLREN")
+                .WithValueField(29, 3, out pllR, name: "PLLR")
+                .WithWriteCallback((_, __) => UpdateClocks());
+
+            Registers.ClockInterruptEnable.Define(this).WithValueField(0, 6, out interruptEnable, name: "CIER").WithReservedBits(6, 26);
+            Registers.ClockInterruptFlag.Define(this).WithValueField(0, 10, FieldMode.Read, valueProviderCallback: _ => interruptFlags, name: "CIFR").WithReservedBits(10, 22);
+            Registers.ClockInterruptClear.Define(this).WithValueField(0, 10, FieldMode.Write, writeCallback: (_, value) =>
+            {
+                interruptFlags &= ~(uint)value;
+                IRQ.Set(interruptFlags != 0);
+            }, name: "CICR").WithReservedBits(10, 22);
+
+            foreach(var (register, reset) in new[]
+            {
+                (Registers.IoPortReset, 0u), (Registers.AhbReset, 0u), (Registers.ApbReset1, 0u), (Registers.ApbReset2, 0u),
+                (Registers.IoPortEnable, 0u), (Registers.AhbEnable, 0x100u), (Registers.ApbEnable1, 0u), (Registers.ApbEnable2, 0u),
+                (Registers.IoPortSleepEnable, 0x3Fu), (Registers.AhbSleepEnable, 0x51301u), (Registers.ApbSleepEnable1, 0xFFFFFFFFu),
+                (Registers.ApbSleepEnable2, 0x177801u), (Registers.IndependentClockConfiguration, 0u),
+                (Registers.IndependentClockConfiguration2, 0u),
+            })
+            {
+                register.Define(this, reset).WithValueField(0, 32, name: register.ToString());
+            }
+
+            Registers.BackupDomainControl.Define(this)
+                .WithFlag(0, out var lseOn, name: "LSEON")
+                .WithFlag(1, FieldMode.Read, valueProviderCallback: _ => lseOn.Value, name: "LSERDY")
+                .WithFlag(2, name: "LSEBYP")
+                .WithValueField(3, 2, name: "LSEDRV")
+                .WithFlag(5, name: "LSECSSON")
+                .WithFlag(6, FieldMode.Read, valueProviderCallback: _ => false, name: "LSECSSD")
+                .WithReservedBits(7, 1)
+                .WithValueField(8, 2, name: "RTCSEL")
+                .WithReservedBits(10, 5)
+                .WithFlag(15, name: "RTCEN")
+                .WithFlag(16, name: "BDRST")
+                .WithReservedBits(17, 7)
+                .WithFlag(24, name: "LSCOEN")
+                .WithFlag(25, name: "LSCOSEL")
+                .WithReservedBits(26, 6)
+                .WithWriteCallback((oldValue, value) =>
+                {
+                    if(TurnedOn(oldValue, value, 0))
+                    {
+                        SetReadyFlag(1);
+                    }
+                });
+
+            Registers.ControlStatus.Define(this)
+                .WithFlag(0, out var lsiOn, name: "LSION")
+                .WithFlag(1, FieldMode.Read, valueProviderCallback: _ => lsiOn.Value, name: "LSIRDY")
+                .WithReservedBits(2, 21)
+                .WithFlag(23, FieldMode.Write, writeCallback: (_, value) => { if(value) { ResetFlags = 0; } }, name: "RMVF")
+                .WithReservedBits(24, 1)
+                .WithValueField(25, 7, FieldMode.Read, valueProviderCallback: _ => ResetFlags, name: "reset flags")
+                .WithWriteCallback((oldValue, value) =>
+                {
+                    if(TurnedOn(oldValue, value, 0))
+                    {
+                        SetReadyFlag(0);
+                    }
+                });
+        }
+
+        private readonly IHasFrequency systick;
+        private readonly ITimer[] timers;
+        private uint interruptFlags;
+        private IValueRegisterField sw, hpre, ppre, hsiDiv, pllSource, pllM, pllN, pllR, interruptEnable;
+
+        private enum Registers
+        {
+            Control = 0x00,
+            InternalClockSourcesCalibration = 0x04,
+            Configuration = 0x08,
+            PllConfiguration = 0x0C,
+            ClockInterruptEnable = 0x18,
+            ClockInterruptFlag = 0x1C,
+            ClockInterruptClear = 0x20,
+            IoPortReset = 0x24,
+            AhbReset = 0x28,
+            ApbReset1 = 0x2C,
+            ApbReset2 = 0x30,
+            IoPortEnable = 0x34,
+            AhbEnable = 0x38,
+            ApbEnable1 = 0x3C,
+            ApbEnable2 = 0x40,
+            IoPortSleepEnable = 0x44,
+            AhbSleepEnable = 0x48,
+            ApbSleepEnable1 = 0x4C,
+            ApbSleepEnable2 = 0x50,
+            IndependentClockConfiguration = 0x54,
+            IndependentClockConfiguration2 = 0x58,
+            BackupDomainControl = 0x5C,
+            ControlStatus = 0x60,
+        }
+    }
+}

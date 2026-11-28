@@ -114,7 +114,8 @@ namespace Antmicro.Renode.Peripherals.STM32
             { Source.SPI3_TX, new[] { (1, 5, 0), (1, 7, 0) } },
             { Source.USART1_RX, new[] { (2, 2, 4), (2, 5, 4) } },
             { Source.USART1_TX, new[] { (2, 7, 4) } },
-            { Source.USART2_RX, new[] { (1, 5, 4) } },
+            // DMA1 stream 7 channel 6 is unused on the F405/F407 and carries USART2_RX on the F401/F411 (RM0383 table 27)
+            { Source.USART2_RX, new[] { (1, 5, 4), (1, 7, 6) } },
             { Source.USART2_TX, new[] { (1, 6, 4) } },
             { Source.USART3_RX, new[] { (1, 1, 4) } },
             { Source.USART3_TX, new[] { (1, 3, 4), (1, 4, 7) } },

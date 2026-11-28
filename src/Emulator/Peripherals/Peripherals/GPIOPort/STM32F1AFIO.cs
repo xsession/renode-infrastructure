@@ -212,6 +212,23 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
             {
                 redirector.Reset();
             }
+
+            // no remap: every timer channel drives its default pins (RM0008 §9.3.7) until MAPR selects another set
+            foreach(var timer in timerGpioRemap.Keys.ToList())
+            {
+                foreach(var pins in timerGpioRemap[timer])
+                {
+                    foreach(var gpioPin in pins)
+                    {
+                        gpioPin.Gpio.AlternateFunctionOutputs[gpioPin.Pin].ActiveFunction = 0;
+                    }
+                }
+                timRemaps[timer] = 0;
+                foreach(var gpioPin in timerGpioRemap[timer][0])
+                {
+                    gpioPin.Gpio.AlternateFunctionOutputs[gpioPin.Pin].ActiveFunction = timer;
+                }
+            }
         }
 
         public long Size => 0x400;

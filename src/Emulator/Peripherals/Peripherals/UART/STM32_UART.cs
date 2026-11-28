@@ -135,6 +135,10 @@ namespace Antmicro.Renode.Peripherals.UART
 
         public GPIO DMARequest { get; } = new GPIO();
 
+        // DMAT: the transmit request follows TXE (always 1 in this model) and pulses after each write of DR, so a
+        // request-paced DMA channel moves one character per request
+        public GPIO TransmitDmaRequest { get; } = new GPIO();
+
         [field: Transient]
         public event Action<byte> CharReceived;
 
@@ -211,6 +215,11 @@ namespace Antmicro.Renode.Peripherals.UART
                         }
                         CharReceived?.Invoke((byte)value);
                         transmissionComplete.Value = true;
+                        if(dmaTransmissionRequest.Value)
+                        {
+                            TransmitDmaRequest.Unset();
+                            TransmitDmaRequest.Set();
+                        }
                         Update();
                     }, name: "DR"
                 )
@@ -276,7 +285,7 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithTaggedFlag("NACK", 4)
                 .WithTaggedFlag("SCEN", 5)
                 .WithFlag(6, out dmaReceptionRequest, name: "DMAR")
-                .WithTaggedFlag("DMAT", 7)
+                .WithFlag(7, out dmaTransmissionRequest, writeCallback: (_, value) => TransmitDmaRequest.Set(value), name: "DMAT")
                 .WithTaggedFlag("RTSE", 8)
                 .WithTaggedFlag("CTSE", 9)
                 .WithTaggedFlag("CTSIE", 10)
@@ -410,6 +419,7 @@ namespace Antmicro.Renode.Peripherals.UART
 
         private IEnumRegisterField<OversamplingMode> oversamplingMode;
         private IFlagRegisterField transmitDataRegisterEmptyInterruptEnabled;
+        private IFlagRegisterField dmaTransmissionRequest;
         private IValueRegisterField dividerFraction;
 
         private uint baudrate;

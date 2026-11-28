@@ -134,6 +134,7 @@ namespace Antmicro.Renode.Peripherals.Analog
             {
                 channelSelected[i] = false;
             }
+            channelSelection = 0;
             currentChannel = 0;
             awaitingConversion = false;
             enabled = false;
@@ -256,7 +257,18 @@ namespace Antmicro.Renode.Peripherals.Analog
             sequenceInProgress = true;
             startFlag.Value = true;
 
-            if(hasChannelSelect)
+            if(SequenceMode)
+            {
+                sequenceCounter = 0;
+                currentChannel = SequenceChannel(0);
+                if(currentChannel < 0)
+                {
+                    sequenceInProgress = false;
+                    startFlag.Value = false;
+                    return;
+                }
+            }
+            else if(hasChannelSelect)
             {
                 // NOTE: We set current channel out of bounds to switch to first active channel
                 currentChannel = (scanDirection == ScanDirection.Ascending) ? -1 : ADCChannelCount;
@@ -366,11 +378,15 @@ namespace Antmicro.Renode.Peripherals.Analog
                 }
                 endOfConversionFlag.Value = true;
                 this.Log(LogLevel.Debug, "Sampled channel {0}", currentChannel);
-                if(dmaEnabled.Value && !adcOverrunFlag.Value)
+                var requestDma = dmaEnabled.Value && !adcOverrunFlag.Value;
+                // EOC and (after the last rank) EOS are set together with the DMA request: raise the ADC interrupt
+                // first, so a higher-priority ADC handler sees EOS before the DMA transfer-complete handler runs
+                SwitchToNextActiveChannel();
+                UpdateInterrupts();
+                if(requestDma)
                 {
                     SendDmaRequest();
                 }
-                SwitchToNextActiveChannel();
                 if(sequenceInProgress && (discontinuousMode?.Value ?? false))
                 {
                     // DISCEN (F0/L0/G0: one rank per trigger): stop until the next start or external trigger
@@ -436,7 +452,7 @@ namespace Antmicro.Renode.Peripherals.Analog
             {
                 iterationFinished = SwitchToNextChannel();
             }
-            while(!iterationFinished && hasChannelSelect && !channelSelected[currentChannel]);
+            while(!iterationFinished && hasChannelSelect && !SequenceMode && !channelSelected[currentChannel]);
 
             if(iterationFinished)
             {
@@ -448,8 +464,32 @@ namespace Antmicro.Renode.Peripherals.Analog
             }
         }
 
+        private bool SequenceMode => hasChannelSelect && (channelSequenceMode?.Value ?? false);
+
+        // CHSELRMOD = 1: the channel of rank `rank` (0-based), or -1 past the end (0xF or rank 8)
+        private int SequenceChannel(int rank)
+        {
+            if(rank >= 8)
+            {
+                return -1;
+            }
+            var channel = (int)((channelSelection >> (4 * rank)) & 0xF);
+            return channel == 0xF ? -1 : channel;
+        }
+
         private bool SwitchToNextChannel()
         {
+            if(SequenceMode)
+            {
+                sequenceCounter++;
+                var next = SequenceChannel(sequenceCounter);
+                if(next < 0)
+                {
+                    return true;
+                }
+                currentChannel = next;
+                return false;
+            }
             if(hasChannelSelect)
             {
                 currentChannel = (scanDirection == ScanDirection.Ascending) ? currentChannel + 1 : currentChannel - 1;
@@ -513,8 +553,17 @@ namespace Antmicro.Renode.Peripherals.Analog
                 .WithFlag(4, out adcOverrunFlag, FieldMode.Read | FieldMode.WriteOneToClear, name: "OVR")
                 .WithFlags(7, WatchdogCount, out analogWatchdogFlags, FieldMode.Read | FieldMode.WriteOneToClear, name: "AWD")
                 .WithReservedBits(7 + WatchdogCount, 3 - WatchdogCount)
-                .WithReservedBits(13, 19)
                 .WithWriteCallback((_, __) => UpdateInterrupts());
+            if(hasScanDirection)
+            {
+                // CCRDY: a CHSELR/CFGR1 channel configuration is applied at once, so it always reads as done
+                isrRegister.WithFlag(13, FieldMode.Read | FieldMode.WriteOneToClear, valueProviderCallback: _ => true, name: "CCRDY")
+                    .WithReservedBits(14, 18);
+            }
+            else
+            {
+                isrRegister.WithReservedBits(13, 19);
+            }
 
             var interruptEnableRegister = new DoubleWordRegister(this)
                 .WithFlag(0, out adcReadyInterruptEnable, name: "ADRDYIE")
@@ -648,7 +697,8 @@ namespace Antmicro.Renode.Peripherals.Analog
                 if(!hasChannelInjection)
                 {
                     configurationRegister1
-                        .WithFlag(21, name: "CHSELRMOD"); // no actual logic, but software expects to read the value back
+                        // CHSELRMOD = 1: CHSELR holds SQ1..SQ8 (4-bit channel numbers, 0xF ends the sequence)
+                        .WithFlag(21, out channelSequenceMode, name: "CHSELRMOD");
                 }
             }
             else
@@ -827,10 +877,15 @@ namespace Antmicro.Renode.Peripherals.Analog
             if(hasChannelSelect)
             {
                 registers.Add((long)Registers.ChannelSelection, new DoubleWordRegister(this)
-                    .WithFlags(0, ADCChannelCount,
-                           valueProviderCallback: (id, __) => channelSelected[id],
-                           writeCallback: (id, _, val) => { this.Log(LogLevel.Debug, "Channel {0} enable set as {1}", id, val); channelSelected[id] = val; })
-                    .WithReservedBits(ADCChannelCount, 32 - ADCChannelCount)
+                    .WithValueField(0, 32, valueProviderCallback: _ => channelSelection, writeCallback: (_, val) =>
+                    {
+                        channelSelection = (uint)val;
+                        for(var i = 0; i < ADCChannelCount; i++)
+                        {
+                            channelSelected[i] = (val & (1UL << i)) != 0;
+                        }
+                        this.Log(LogLevel.Debug, "CHSELR set to 0x{0:X}", val);
+                    }, name: "CHSELR")
                 );
             }
 
@@ -1058,14 +1113,15 @@ namespace Antmicro.Renode.Peripherals.Analog
                 /* SMP1 and SMP2 defined in 0-2 and 4-6, other bits from 8 to 8 + channelCount are
                  * to select SMP1 or SMP2.
                  */
+                // kept so that software reading the configuration back (the G0 HAL checks SMP1) sees it
                 var smpr = new DoubleWordRegister(this)
-                    .WithTag("SMP1", 0, 3)
+                    .WithValueField(0, 3, name: "SMP1")
                     .WithReservedBits(3, 1)
-                    .WithTag("SMP2", 4, 3)
+                    .WithValueField(4, 3, name: "SMP2")
                     .WithReservedBits(7, 1);
                 for(int i = 0; i < ADCChannelCount; i++)
                 {
-                    smpr.Tag($"SMPSEL{i}", 8 + i, 1);
+                    smpr.WithFlag(8 + i, name: $"SMPSEL{i}");
                 }
                 smpr.Reserved(32 - (24 - ADCChannelCount), 24 - ADCChannelCount);
                 registers.Add((long)Registers.SamplingTime, smpr);
@@ -1186,6 +1242,8 @@ namespace Antmicro.Renode.Peripherals.Analog
         private IValueRegisterField[] analogWatchdogHighValues;
         private IValueRegisterField[] analogWatchdogLowValues;
         private readonly bool[] channelSelected;
+        private uint channelSelection;
+        private IFlagRegisterField channelSequenceMode;
         private readonly IValueRegisterField[] regularSequence = new IValueRegisterField[MaximumSequenceLength];
         private readonly IValueRegisterField[] injectedSequence = new IValueRegisterField[MaximumInjectedSequenceLength];
         private readonly IValueRegisterField[] injectedData = new IValueRegisterField[MaximumInjectedSequenceLength];

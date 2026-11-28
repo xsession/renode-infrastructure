@@ -60,7 +60,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     .WithFlag(28, out var pllsaion, name: "PLLSAION")
                     .WithFlag(29, FieldMode.Read, valueProviderCallback: _ => pllsaion.Value, name: "PLLSAIRDY")
                     .WithReservedBits(30, 2)
-                    .WithWriteCallback((_, __) => UpdateClocks())
+                    .WithWriteCallback((oldValue, value) =>
+                    {
+                        // HSI, HSE, PLL, PLLI2S, PLLSAI switched on -> CIR HSIRDYF (2) .. PLLSAIRDYF (6)
+                        foreach(var (bit, flag) in new[] { (0, 2), (16, 3), (24, 4), (26, 5), (28, 6) })
+                        {
+                            if(((value & ~oldValue) & (1u << bit)) != 0)
+                            {
+                                SetReadyFlag(flag);
+                            }
+                        }
+                        UpdateClocks();
+                    })
                 },
                 {(long)Registers.PLLConfiguration, new DoubleWordRegister(this, 0x24003010)
                     .WithValueField(0, 6, out pllM, name: "PLLM")
@@ -89,7 +100,18 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     .WithValueField(30, 2, name: "MCO2")
                     .WithWriteCallback((_, __) => UpdateClocks())
                 },
-                //ClockInterrupt not implemented
+                // CIR: ready flags (set when an oscillator turns on with its RDYIE set) raise IRQ until cleared
+                {(long)Registers.ClockInterrupt, new DoubleWordRegister(this)
+                    .WithValueField(0, 8, FieldMode.Read, valueProviderCallback: _ => clockInterruptFlags, name: "RDYF")
+                    .WithValueField(8, 7, out clockInterruptEnable, name: "RDYIE")
+                    .WithReservedBits(15, 1)
+                    .WithValueField(16, 8, FieldMode.Write, writeCallback: (_, value) =>
+                    {
+                        clockInterruptFlags &= ~(uint)value;
+                        IRQ.Set(clockInterruptFlags != 0);
+                    }, name: "RDYC")
+                    .WithReservedBits(24, 8)
+                },
                 {(long)Registers.AHB1PeripheralReset, new DoubleWordRegister(this)
                     .WithValueField(0, 11, name: "GPIOxRST")
                     .WithReservedBits(11, 1)
@@ -303,6 +325,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                         })
                     .WithValueField(16, 1, name: "BDRST")
                     .WithReservedBits(17, 15)
+                    .WithWriteCallback((oldValue, value) =>
+                    {
+                        if(((value & ~oldValue) & 1) != 0)
+                        {
+                            SetReadyFlag(1);
+                        }
+                    })
                 },
                 {(long)Registers.ClockControlAndStatus, new DoubleWordRegister(this, 0x0E000000)
                     .WithFlag(0, out var lsion, name: "LSION")
@@ -316,6 +345,13 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     .WithTag("IWDGRSTF", 29, 1)
                     .WithTag("WWDGRSTF", 30, 1)
                     .WithTag("LPWRRSTF", 31, 1)
+                    .WithWriteCallback((oldValue, value) =>
+                    {
+                        if(((value & ~oldValue) & 1) != 0)
+                        {
+                            SetReadyFlag(0);
+                        }
+                    })
                 },
                 {(long)Registers.SpreadSpectrumClockGeneration, new DoubleWordRegister(this)
                     .WithValueField(0, 13, name: "MODPER")
@@ -428,6 +464,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public void Reset()
         {
             RegistersCollection.Reset();
+            clockInterruptFlags = 0;
+            IRQ.Unset();
             UpdateClocks();
             Timer9Reset.Unset();
         }
@@ -440,6 +478,22 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         // Will be removed after we refactor this model and
         // introduce a clean solution for resetting peripherals; 
         public GPIO Timer9Reset { get; } = new GPIO();
+
+        /// <summary>The RCC global interrupt (CIR ready flags).</summary>
+        public GPIO IRQ { get; } = new GPIO();
+
+        private void SetReadyFlag(int flag)
+        {
+            if(((clockInterruptEnable.Value >> flag) & 1) == 0)
+            {
+                return;
+            }
+            clockInterruptFlags |= 1u << flag;
+            IRQ.Set(true);
+        }
+
+        private uint clockInterruptFlags;
+        private IValueRegisterField clockInterruptEnable;
 
         private enum Registers
         {

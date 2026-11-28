@@ -65,10 +65,10 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                 var lowId = offset / 4;
                 var highId = lowId + 8;
 
-                configurationLowRegister.DefineEnumField<PinMode>(offset, 2, name: $"MODE{lowId}", writeCallback: (_, value) => pins[lowId] = value, valueProviderCallback: _ => pins[lowId]);
+                configurationLowRegister.DefineEnumField<PinMode>(offset, 2, name: $"MODE{lowId}", writeCallback: (_, value) => SetPinMode(lowId, value), valueProviderCallback: _ => pins[lowId]);
                 configurationLowRegister.DefineEnumField<OutputMode>(offset + 2, 2, name: $"CNF{lowId}", writeCallback: (_, value) => ChangeOutputMode(lowId, value), valueProviderCallback: _ => pinsOutputMode[lowId]);
 
-                configurationHighRegister.DefineEnumField<PinMode>(offset, 2, name: $"MODE{highId}", writeCallback: (_, value) => pins[highId] = value, valueProviderCallback: _ => pins[highId]);
+                configurationHighRegister.DefineEnumField<PinMode>(offset, 2, name: $"MODE{highId}", writeCallback: (_, value) => SetPinMode(highId, value), valueProviderCallback: _ => pins[highId]);
                 configurationHighRegister.DefineEnumField<OutputMode>(offset + 2, 2, name: $"CNF{highId}", writeCallback: (_, value) => ChangeOutputMode(highId, value), valueProviderCallback: _ => pinsOutputMode[highId]);
             }
 
@@ -82,7 +82,8 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                 },
                 {(long)Registers.OutputData, new DoubleWordRegister(this)
                     // upper 16 bits are reserved
-                    .WithValueField(0, 16, name: "ODR", writeCallback: (_, value) => SetConnectionsStateUsingBits((uint)value), valueProviderCallback: _ => BitHelper.GetValueFromBitsArray(Connections.Values.Select(x=>x.IsSet)))
+                    // for an input pin ODR only selects the pull-up (1) or pull-down (0); the pin is not driven
+                    .WithValueField(0, 16, name: "ODR", writeCallback: (_, value) => WriteOutputLatch((uint)value), valueProviderCallback: _ => outputLatch)
                 },
                 {(long)Registers.BitSetReset, new DoubleWordRegister(this)
                     .WithValueField(16, 16, FieldMode.Write, name: "BR", writeCallback: (_, value) => SetBitsFromMask((uint)value, false))
@@ -119,6 +120,7 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
         public override void Reset()
         {
             base.Reset();
+            outputLatch = 0;
             registers.Reset();
             for(var i = 0; i < NumberOfPorts; i++)
             {
@@ -153,6 +155,31 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
         // however they represent the output pins of this peripheral hence the name.
         public GPIOAlternateFunction[] AlternateFunctionOutputs;
 
+        private void WriteOutputLatch(uint value)
+        {
+            outputLatch = value & 0xFFFF;
+            for(var i = 0; i < NumberOfPorts; i++)
+            {
+                if(pins[i] != PinMode.Input)
+                {
+                    WritePin(i, (outputLatch & (1u << i)) != 0);
+                }
+            }
+        }
+
+        private void SetPinMode(int number, PinMode mode)
+        {
+            var wasInput = pins[number] == PinMode.Input;
+            pins[number] = mode;
+            if(wasInput && mode != PinMode.Input)
+            {
+                // a pin turned output drives the latched ODR value
+                WritePin(number, (outputLatch & (1u << number)) != 0);
+            }
+        }
+
+        private uint outputLatch;
+
         private void WritePin(int number, bool value)
         {
             State[number] = value;
@@ -180,9 +207,10 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
         {
             foreach(var bit in BitHelper.GetSetBits(mask))
             {
+                outputLatch = state ? outputLatch | (1u << bit) : outputLatch & ~(1u << bit);
                 if(pins[bit] == PinMode.Input)
                 {
-                    this.Log(LogLevel.Warning, "Trying to set the state of the input pin #{0}", bit);
+                    // selects the pull-up/pull-down of an input
                     continue;
                 }
 
@@ -212,8 +240,8 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
 
             public void Reset()
             {
+                // the active function (which timer drives this pin) belongs to the AFIO remap state
                 IsConnected = false;
-                ActiveFunction = 0;
             }
 
             public void OnGPIO(int number, bool value)
