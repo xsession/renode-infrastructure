@@ -17,7 +17,8 @@ namespace Antmicro.Renode.Peripherals.Memory
 {
     public class GenericI2cEeprom : II2CPeripheral
     {
-        public GenericI2cEeprom(IMemory memory, int addressBitSize = DefaultAddressBitSize, bool writable = DefaultWritable, int pageSize = DefaultPageSize)
+        public GenericI2cEeprom(IMemory memory, int addressBitSize = DefaultAddressBitSize, bool writable = DefaultWritable, int pageSize = DefaultPageSize,
+            bool currentAddressRead = false)
         {
             if(addressBitSize != 8 && addressBitSize != 16)
             {
@@ -31,10 +32,12 @@ namespace Antmicro.Renode.Peripherals.Memory
             addressSize = addressBitSize / 8;
             this.writable = writable;
             this.pageSize = pageSize;
+            this.currentAddressRead = currentAddressRead;
         }
 
-        public GenericI2cEeprom(ulong size, int addressBitSize = DefaultAddressBitSize, bool writable = DefaultWritable, int pageSize = DefaultPageSize)
-            : this(new ArrayMemory(size, Byte.MaxValue), addressBitSize, writable, pageSize)
+        public GenericI2cEeprom(ulong size, int addressBitSize = DefaultAddressBitSize, bool writable = DefaultWritable, int pageSize = DefaultPageSize,
+            bool currentAddressRead = false)
+            : this(new ArrayMemory(size, Byte.MaxValue), addressBitSize, writable, pageSize, currentAddressRead)
         {
         }
 
@@ -99,7 +102,9 @@ namespace Antmicro.Renode.Peripherals.Memory
             var address = Enumerable.Empty<byte>();
             var data = Enumerable.Empty<byte>();
 
-            if(addressBytes != addressSize && count > 0)
+            // currentAddressRead: a read without a new address continues at the address pointer (24Cxx "current
+            // address read"); otherwise the pointer's bytes come first
+            if(!currentAddressRead && addressBytes != addressSize && count > 0)
             {
                 address = BitHelper.GetBytesFromValue((ulong)currentAddress, typeSize: addressSize, reverse: true)
                     .Skip(addressBytes)
@@ -167,6 +172,7 @@ namespace Antmicro.Renode.Peripherals.Memory
         private readonly int addressSize;
         private readonly bool writable;
         private readonly int pageSize;
+        private readonly bool currentAddressRead;
 
         private const int DefaultAddressBitSize = 8;
         private const bool DefaultWritable = true;

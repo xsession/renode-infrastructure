@@ -2957,10 +2957,12 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
                 systick.Reset();
                 systick.AutoUpdate = true;
+                counterAtResetValue = true;
             }
 
             public void UpdateSystickValue()
             {
+                counterAtResetValue = false;
                 if(reloadValue == 0)
                 {
                     // Write to this register does not trigger the SysTick exception logic, so disable the timer before setting its value to 0
@@ -2996,6 +2998,13 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
                         return;
                     }
                     parent.NoisyLog("Systick_{0} {1}", IsSecure ? "S" : "NS", value ? "enabled" : "disabled");
+                    if(value && counterAtResetValue)
+                    {
+                        // CURRENT is 0 out of reset: the first clock reloads it, so counting starts from RELOAD
+                        // (firmware that does not clear CURRENT before enabling, e.g. TI's driverlib, relies on it)
+                        systick.Value = Reload;
+                    }
+                    counterAtResetValue = false;
                     systick.Enabled = value;
                 }
             }
@@ -3051,6 +3060,7 @@ namespace Antmicro.Renode.Peripherals.IRQControllers
 
             private ulong reloadValue;
             private bool systickEnabled; // ENABLE
+            private bool counterAtResetValue = true;
             private readonly LimitTimer systick;
             private readonly NVIC parent;
         }
