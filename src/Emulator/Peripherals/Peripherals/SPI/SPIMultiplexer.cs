@@ -17,9 +17,13 @@ namespace Antmicro.Renode.Peripherals.SPI
 {
     public class SPIMultiplexer : SimpleContainer<ISPIPeripheral>, IGPIOReceiver, ISPIPeripheral
     {
-        public SPIMultiplexer(IMachine machine, bool suppressExplicitFinishTransmission = true) : base(machine)
+        // multipleSelection (embeddyn): with several chip selects active every selected device gets the byte and MISO
+        // is the wired-AND of their responses (a device that does not drive answers 0xFF), with a warning about the
+        // contention; without it such a transfer is refused (0xFF), as before.
+        public SPIMultiplexer(IMachine machine, bool suppressExplicitFinishTransmission = true, bool multipleSelection = false) : base(machine)
         {
             this.suppressExplicitFinishTransmission = suppressExplicitFinishTransmission;
+            this.multipleSelection = multipleSelection;
             chipSelects = new HashSet<int>();
             activeLowSignals = new HashSet<int>();
             inputState = new Dictionary<int, bool>();
@@ -59,8 +63,26 @@ namespace Antmicro.Renode.Peripherals.SPI
 
             if(chipSelects.Count > 1)
             {
-                this.Log(LogLevel.Warning, "Tried to transmit byte 0x{0:X}, but multiple devices are currently selected ({1}) - ignoring transfer and returning a dummy byte", data, Misc.PrettyPrintCollectionHex(chipSelects));
-                return 0xFF;
+                if(!multipleSelection)
+                {
+                    this.Log(LogLevel.Warning, "Tried to transmit byte 0x{0:X}, but multiple devices are currently selected ({1}) - ignoring transfer and returning a dummy byte", data, Misc.PrettyPrintCollectionHex(chipSelects));
+                    return 0xFF;
+                }
+                byte result = 0xFF;
+                foreach(var selected in chipSelects.OrderBy(x => x))
+                {
+                    if(TryGetByAddress(selected, out var target))
+                    {
+                        result &= target.Transmit(data);
+                    }
+                }
+                var key = string.Join(",", chipSelects.OrderBy(x => x));
+                if(key != lastContention)
+                {
+                    lastContention = key;
+                    this.Log(LogLevel.Warning, "Devices {0} are selected together: each gets the bytes and MISO is their wired-AND (bus contention on real hardware)", Misc.PrettyPrintCollectionHex(chipSelects));
+                }
+                return result;
             }
 
             var deviceAddress = chipSelects.First();
@@ -88,6 +110,14 @@ namespace Antmicro.Renode.Peripherals.SPI
 
             if(chipSelects.Count > 1)
             {
+                if(multipleSelection)
+                {
+                    foreach(var selected in chipSelects.ToList())
+                    {
+                        FinishTransmissionByAddress(selected);
+                    }
+                    return;
+                }
                 this.Log(LogLevel.Warning, "Tried to finish transmission, but multiple devices are currently selected ({0})", Misc.PrettyPrintCollectionHex(chipSelects));
                 return;
             }
@@ -132,5 +162,7 @@ namespace Antmicro.Renode.Peripherals.SPI
         private readonly HashSet<int> activeLowSignals;
         private readonly Dictionary<int, bool> inputState;
         private readonly bool suppressExplicitFinishTransmission;
+        private readonly bool multipleSelection;
+        private string lastContention;
     }
 }

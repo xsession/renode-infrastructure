@@ -17,8 +17,16 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
     [AllowedTranslations(AllowedTranslation.ByteToDoubleWord | AllowedTranslation.WordToDoubleWord)]
     public sealed class STM32F4_RCC : IDoubleWordPeripheral, IKnownSize, IProvidesRegisterCollection<DoubleWordRegisterCollection>
     {
-        public STM32F4_RCC(IMachine machine, STM32F4_RTC rtcPeripheral)
+        public STM32F4_RCC(IMachine machine, STM32F4_RTC rtcPeripheral, IHasFrequency systick = null, ITimer[] apb1Timers = null,
+            ITimer[] apb2Timers = null, long hseFrequency = 8000000)
         {
+            // Optional clock tree (embeddyn): when systick or timers are given, SYSCLK (HSI 16 MHz, HSE, PLL =
+            // source / PLLM * PLLN / PLLP), HCLK (HPRE) and PCLK1/PCLK2 (PPRE1/PPRE2) drive the SysTick frequency
+            // and the timer clocks (twice PCLKx when its prescaler is not 1), as the HAL computes them.
+            this.systick = systick;
+            this.apb1Timers = apb1Timers ?? new ITimer[0];
+            this.apb2Timers = apb2Timers ?? new ITimer[0];
+            HseFrequency = hseFrequency;
             // Renode, in general, does not include clock control peripherals.
             // While this is doable, it seldom benefits real software development
             // and is very cumbersome to maintain.
@@ -52,31 +60,34 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     .WithFlag(28, out var pllsaion, name: "PLLSAION")
                     .WithFlag(29, FieldMode.Read, valueProviderCallback: _ => pllsaion.Value, name: "PLLSAIRDY")
                     .WithReservedBits(30, 2)
+                    .WithWriteCallback((_, __) => UpdateClocks())
                 },
                 {(long)Registers.PLLConfiguration, new DoubleWordRegister(this, 0x24003010)
-                    .WithValueField(0, 6, name: "PLLM")
-                    .WithValueField(6, 9, name: "PLLN")
+                    .WithValueField(0, 6, out pllM, name: "PLLM")
+                    .WithValueField(6, 9, out pllN, name: "PLLN")
                     .WithReservedBits(15, 1)
-                    .WithValueField(16, 2, name: "PLLP")
+                    .WithValueField(16, 2, out pllP, name: "PLLP")
                     .WithReservedBits(18, 4)
-                    .WithValueField(22, 1, name: "PLLSRC")
+                    .WithValueField(22, 1, out pllSource, name: "PLLSRC")
                     .WithReservedBits(23, 1)
                     .WithValueField(24, 4, name: "PLLQ")
                     .WithReservedBits(28, 4)
+                    .WithWriteCallback((_, __) => UpdateClocks())
                 },
                 {(long)Registers.ClockConfiguration, new DoubleWordRegister(this)
-                    .WithValueField(0, 2, out var systemClockSwitch, name: "SW")
+                    .WithValueField(0, 2, out systemClockSwitch, name: "SW")
                     .WithValueField(2, 2, FieldMode.Read, name: "SWS", valueProviderCallback: _ => systemClockSwitch.Value)
-                    .WithValueField(4, 4, name: "HPRE")
+                    .WithValueField(4, 4, out hpre, name: "HPRE")
                     .WithReservedBits(8, 2)
-                    .WithValueField(10, 3, name: "PPRE1")
-                    .WithValueField(13, 3, name: "PPRE2")
+                    .WithValueField(10, 3, out ppre1, name: "PPRE1")
+                    .WithValueField(13, 3, out ppre2, name: "PPRE2")
                     .WithValueField(16, 5, name: "RTCPRE")
                     .WithValueField(21, 2, name: "MCO1")
                     .WithValueField(23, 1, name: "I2SSCR")
                     .WithValueField(24, 3, name: "MCO1PRE")
                     .WithValueField(27, 3, name: "MCO2PRE")
                     .WithValueField(30, 2, name: "MCO2")
+                    .WithWriteCallback((_, __) => UpdateClocks())
                 },
                 //ClockInterrupt not implemented
                 {(long)Registers.AHB1PeripheralReset, new DoubleWordRegister(this)
@@ -344,7 +355,65 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             };
 
             RegistersCollection = new DoubleWordRegisterCollection(this, registersMap);
+            UpdateClocks();
         }
+
+        public long HseFrequency { get; set; }
+
+        public long SystemClock
+        {
+            get
+            {
+                switch(systemClockSwitch.Value)
+                {
+                case 1:
+                    return HseFrequency;
+                case 2:
+                    var input = pllSource.Value == 1 ? HseFrequency : 16000000;
+                    var m = pllM.Value == 0 ? 1 : (long)pllM.Value;
+                    return input / m * (long)pllN.Value / (2 * ((long)pllP.Value + 1));
+                default:
+                    return 16000000;
+                }
+            }
+        }
+
+        public long Hclk => SystemClock >> AhbShift((int)hpre.Value);
+
+        public long Pclk1 => Hclk >> ApbShift((int)ppre1.Value);
+
+        public long Pclk2 => Hclk >> ApbShift((int)ppre2.Value);
+
+        private static int AhbShift(int value) => (value & 8) == 0 ? 0 : new[] { 1, 2, 3, 4, 6, 7, 8, 9 }[value & 7];
+
+        private static int ApbShift(int value) => (value & 4) == 0 ? 0 : (value & 3) + 1;
+
+        private void UpdateClocks()
+        {
+            if(systemClockSwitch == null)
+            {
+                return;
+            }
+            if(systick != null)
+            {
+                systick.Frequency = (ulong)Hclk;
+            }
+            var timers1 = ApbShift((int)ppre1.Value) == 0 ? Pclk1 : 2 * Pclk1;
+            var timers2 = ApbShift((int)ppre2.Value) == 0 ? Pclk2 : 2 * Pclk2;
+            foreach(var timer in apb1Timers)
+            {
+                timer.Frequency = (ulong)timers1;
+            }
+            foreach(var timer in apb2Timers)
+            {
+                timer.Frequency = (ulong)timers2;
+            }
+        }
+
+        private readonly IHasFrequency systick;
+        private readonly ITimer[] apb1Timers;
+        private readonly ITimer[] apb2Timers;
+        private IValueRegisterField systemClockSwitch, hpre, ppre1, ppre2, pllM, pllN, pllP, pllSource;
 
         public uint ReadDoubleWord(long offset)
         {
@@ -359,6 +428,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         public void Reset()
         {
             RegistersCollection.Reset();
+            UpdateClocks();
             Timer9Reset.Unset();
         }
 

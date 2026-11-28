@@ -191,7 +191,9 @@ namespace Antmicro.Renode.Peripherals.DMA
                 var streamOffset = id * StreamStep;
 
                 (Registers.StreamConfiguration + streamOffset).Define(parent)
-                    .WithFlag(0, out isEnabled, name: "EN", writeCallback: (_, value) => HandleEnable(value))
+                    // a transfer starts when EN goes from 0 to 1, not on every write of the register with EN set (the HAL
+                    // rewrites CR to clear interrupt enables while a stream runs)
+                    .WithFlag(0, out isEnabled, name: "EN", writeCallback: (previous, value) => { if(!previous && value) { HandleEnable(value); } })
                     .WithTaggedFlag("DMEIE", 1)
                     .WithTaggedFlag("TEIE", 2)
                     .WithTaggedFlag("HTIE", 3)
@@ -210,7 +212,9 @@ namespace Antmicro.Renode.Peripherals.DMA
                     .WithTaggedFlag("TRBUFF", 20)
                     .WithTag("PBURST", 21, 2)
                     .WithTag("MBURST", 23, 2)
-                    .WithReservedBits(25, 7);
+                    // kept so that a request router (STM32F4_DMARequestRouter) can see which request a stream serves
+                    .WithValueField(25, 3, name: "CHSEL")
+                    .WithReservedBits(28, 4);
 
                 (Registers.StreamNumberOfData + streamOffset).Define(parent)
                     .WithValueField(0, 16, out nrOfData, name: "NDT")
@@ -260,12 +264,14 @@ namespace Antmicro.Renode.Peripherals.DMA
                     {
                         parent.transferCompleteIrqStatus[id].Value = true;
                         dataOffset = 0;
+                        // the hardware clears EN at the end of a (non-circular) transfer
+                        isEnabled.Value = false;
                         parent.UpdateInterrupts();
                     }
                 }
                 else
                 {
-                    parent.WarningLog("Error in DMA configuration detected. Ignoring transfer request.");
+                    parent.WarningLog("Stream {0}: error in DMA configuration detected. Ignoring transfer request.", id);
                 }
             }
 
@@ -273,7 +279,7 @@ namespace Antmicro.Renode.Peripherals.DMA
             {
                 if(nrOfData.Value == 0)
                 {
-                    parent.WarningLog("Attempting to create DMA request with no data to send. Ignoring operation.");
+                    parent.WarningLog("Stream {0}: attempting to create DMA request with no data to send (NDTR = 0). Ignoring operation.", id);
                     return null;
                 }
 
