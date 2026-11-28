@@ -159,13 +159,17 @@ namespace Antmicro.Renode.Peripherals.Video
                     }
                 }
 
+                // a disabled layer is not composited: blend it fully transparent (formats without alpha, such as
+                // RGB565, would otherwise cover the other layer with the disabled layer's black background buffer)
+                var layer0Shown = layer[0].LayerEnableFlag.ShadowValue;
+                var layer1Shown = layer[1].LayerEnableFlag.ShadowValue;
                 blender.Blend(localLayerBuffer[0], localLayerBuffer[1],
                     ref buffer,
                     backgroundColor,
-                    (byte)layer[0].ConstantAlphaConfigurationField.Value,
-                    layer[1].BlendingFactor2.Value == BlendingFactor2.Multiply ? PixelBlendingMode.Multiply : PixelBlendingMode.NoModification,
-                    (byte)layer[1].ConstantAlphaConfigurationField.Value,
-                    layer[1].BlendingFactor1.Value == BlendingFactor1.Multiply ? PixelBlendingMode.Multiply : PixelBlendingMode.NoModification);
+                    layer0Shown ? (byte)layer[0].ConstantAlphaConfigurationField.Value : (byte)0,
+                    !layer0Shown || layer[1].BlendingFactor2.Value == BlendingFactor2.Multiply ? PixelBlendingMode.Multiply : PixelBlendingMode.NoModification,
+                    layer1Shown ? (byte)layer[1].ConstantAlphaConfigurationField.Value : (byte)0,
+                    !layer1Shown || layer[1].BlendingFactor1.Value == BlendingFactor1.Multiply ? PixelBlendingMode.Multiply : PixelBlendingMode.NoModification);
 
                 interruptManager.SetInterrupt(Events.Line);
                 if(verticalBlankingReload.Value)
