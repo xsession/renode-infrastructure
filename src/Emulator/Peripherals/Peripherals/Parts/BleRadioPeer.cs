@@ -9,6 +9,7 @@ using System.Linq;
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Time;
+using Antmicro.Renode.Peripherals.Timers;
 using Antmicro.Renode.Peripherals.Wireless;
 
 namespace Antmicro.Renode.Peripherals.Parts
@@ -26,7 +27,8 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// central is the master and hands a packet in whenever the sketch's receiver opens);</item>
     /// <item>the link layer acknowledges with SN/NESN, answers VERSION_IND, FEATURE_REQ, LENGTH_REQ, PING_REQ (others
     /// get UNKNOWN_RSP) and ends on TERMINATE_IND; L2CAP carries ATT (CID 4) to the GATT logic and answers connection
-    /// parameter update requests (CID 5); SMP (CID 6) is refused.</item>
+    /// parameter update requests (CID 5); SMP (CID 6) pairs with LE Secure Connections and the link layer then encrypts
+    /// (LL_ENC_REQ, AES-CCM). Several connections run at once, told apart by access address.</item>
     /// </list>
     /// The radio model ignores channels and timing of the access windows, so packets go where the sketch listens next.
     /// </summary>
@@ -37,6 +39,8 @@ namespace Antmicro.Renode.Peripherals.Parts
             this.radio = radio;
             radio.FrameSent += (_, frame) => OnFrameSent(frame);
             radio.RxStarted += _ => OnRxStarted();
+            deliverTimer = new LimitTimer(machine.ClockSource, 1000000, this, "deliver", limit: 40, direction: Direction.Ascending, workMode: WorkMode.OneShot, eventEnabled: true);
+            deliverTimer.LimitReached += OnDeliverTimer;
         }
 
         public string CentralAddress { get; set; } = "C0:FF:EE:00:00:AA";
@@ -49,8 +53,12 @@ namespace Antmicro.Renode.Peripherals.Parts
             base.Reset();
             pendingRx = null;
             connectRequested = false;
-            ResetLinkLayer();
+            deliverFrame = null;
+            deliverTimer?.Reset();     // null while the base constructor resets
         }
+
+        protected override string SketchAddress =>
+            sketchAddress != null ? AddressString(sketchAddress) : Address;
 
         public override void CentralConnect(string address = "C0:FF:EE:00:00:AA")
         {
@@ -61,22 +69,23 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         public override void CentralDisconnect()
         {
+            connection = CentralConnection;
             if(connection != null)
             {
-                txQueue.Enqueue(Tuple.Create((byte)3, new byte[] { 0x02, 0x13 }));     // LL_TERMINATE_IND
-                terminating = true;
+                L.TxQueue.Enqueue(Tuple.Create((byte)3, new byte[] { 0x02, 0x13 }));     // LL_TERMINATE_IND
+                L.Terminating = true;
             }
         }
 
-        protected override void SendAtt(params byte[] att)
+        protected override void SendL2cap(int cid, byte[] payload)
         {
             if(connection == null)
             {
                 return;
             }
-            var l2cap = new List<byte> { Lo(att.Length), Hi(att.Length), 0x04, 0x00 };
-            l2cap.AddRange(att);
-            txQueue.Enqueue(Tuple.Create((byte)2, l2cap.ToArray()));
+            var l2cap = new List<byte> { Lo(payload.Length), Hi(payload.Length), Lo(cid), Hi(cid) };
+            l2cap.AddRange(payload);
+            L.TxQueue.Enqueue(Tuple.Create((byte)2, l2cap.ToArray()));
         }
 
         // ---- radio ----
@@ -95,10 +104,10 @@ namespace Antmicro.Renode.Peripherals.Parts
             {
                 OnAdvertisingPdu(header, payload);
             }
-            else if(connection != null)
+            else if((connection = ByAccessAddress(aa)) != null)
             {
-                lastSketchTx = machine.ElapsedVirtualTime.TimeElapsed.TotalMilliseconds;
-                sketchMoreData = (header & 0x10) != 0;
+                L.LastSketchTx = machine.ElapsedVirtualTime.TimeElapsed.TotalMilliseconds;
+                L.SketchMoreData = (header & 0x10) != 0;
                 OnDataPdu(header, payload);
                 if(connection != null && connection.LocalIsCentral)
                 {
@@ -110,13 +119,35 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         // the packet's access address ends 40 us (preamble and access address at 1M PHY) after the receiver starts: a
         // link layer handles READY first (Cordio clears EVENTS_ADDRESS there and arms its receive timeout)
+        // A clock-driven one-shot rather than ScheduleAction, which waits for the next synchronisation point: a quantum
+        // later the sketch's receive timeout (about 95 us after RXEN for a packet T_IFS after its own) has expired.
+        // A packet whose window has closed meanwhile is dropped, as on the air; the radio would otherwise queue it and
+        // hand it to whatever the next receive is.
         private void Deliver(byte[] f)
         {
-            machine.ScheduleAction(TimeInterval.FromMicroseconds(40), _ =>
+            deliverFrame = f;
+            deliverAccessAddress = radio.AccessAddress;
+            deliverTimer.Enabled = false;
+            deliverTimer.Value = 0;
+            deliverTimer.Enabled = true;
+        }
+
+        private void OnDeliverTimer()
+        {
+            deliverTimer.Enabled = false;
+            var f = deliverFrame;
+            deliverFrame = null;
+            if(f == null)
             {
-                Air('<', f);
-                radio.ReceiveFrame(f, null);
-            });
+                return;
+            }
+            if(!radio.Receiving || radio.AccessAddress != deliverAccessAddress)
+            {
+                Air('x', f);
+                return;
+            }
+            Air('<', f);
+            radio.ReceiveFrame(f, null);
         }
 
         private void Air(char direction, byte[] f)
@@ -150,17 +181,18 @@ namespace Antmicro.Renode.Peripherals.Parts
                 }
                 return;
             }
+            connection = ByAccessAddress(radio.AccessAddress);
             if(connection != null && !connection.LocalIsCentral)
             {
                 // the emulated central is the master: its packet opens each connection event; within an event (the
                 // receive the sketch opens right after its answer) it sends again only when either side has more data
                 var now = machine.ElapsedVirtualTime.TimeElapsed.TotalMilliseconds;
-                if(now - lastSketchTx < 1.0 && !ourMoreData && !sketchMoreData)
+                if(now - L.LastSketchTx < 1.0 && !L.OurMoreData && !L.SketchMoreData)
                 {
                     return;
                 }
                 var pdu = NextPdu();
-                ourMoreData = (pdu[0] & 0x10) != 0;
+                L.OurMoreData = (pdu[0] & 0x10) != 0;
                 Deliver(DataFrame(pdu));
             }
         }
@@ -183,8 +215,7 @@ namespace Antmicro.Renode.Peripherals.Parts
                     {
                         connectRequested = false;
                         pendingRx = ConnectIndFrame();
-                        connection = new Connection { Handle = 0x0041, PeerAddress = CentralAddress, LocalIsCentral = false };
-                        ResetLinkLayer();
+                        connection = AddConnection(new RadioConnection { PeerAddress = CentralAddress, LocalIsCentral = false, AccessAddress = CentralAccessAddress });
                         Advertising = false;
                         centralLog.Append("connected\n");
                     }
@@ -215,9 +246,9 @@ namespace Antmicro.Renode.Peripherals.Parts
                 var peer = PeerList.FirstOrDefault(p => AddressBytes(p[0]).SequenceEqual(advA));
                 if(peer != null)
                 {
-                    connection = new Connection { Handle = 0x0040, PeerAddress = peer[0], LocalIsCentral = true };
-                    peerDb = BuildDb();
-                    ResetLinkLayer();
+                    // LLData starts with the connection's access address
+                    connection = AddConnection(new RadioConnection { PeerAddress = peer[0], LocalIsCentral = true, AccessAddress = BitConverter.ToUInt32(payload, 12) });
+                    connection.Db = BuildDb();
                     this.Log(LogLevel.Info, "connected to the sketch as {0}", peer[0]);
                 }
                 return;
@@ -229,31 +260,39 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         private void OnDataPdu(byte header, byte[] payload)
         {
-            var sn = (header >> 3) & 1;
+            var snIn = (header >> 3) & 1;
             var nesnIn = (header >> 2) & 1;
-            if(nesnIn != this.sn)
+            if(nesnIn != L.Sn)
             {
                 // our last packet was acknowledged
-                this.sn ^= 1;
-                if(lastSent != null)
+                L.Sn ^= 1;
+                if(L.LastSent != null)
                 {
-                    lastSent = null;
-                    if(terminating && txQueue.Count == 0)
+                    L.LastSent = null;
+                    if(L.Terminating && L.TxQueue.Count == 0)
                     {
                         EndConnection("disconnected");
                         return;
                     }
                 }
             }
-            if(sn != nesn)
+            if(snIn != L.Nesn)
             {
                 return;     // a retransmission we already have
             }
-            nesn ^= 1;
+            L.Nesn ^= 1;
             var llid = header & 3;
             if(payload.Length == 0)
             {
                 return;
+            }
+            if(L.EncryptRx)
+            {
+                payload = Decrypt(header, payload);
+                if(payload == null)
+                {
+                    return;
+                }
             }
             switch(llid)
             {
@@ -261,18 +300,18 @@ namespace Antmicro.Renode.Peripherals.Parts
                 Control(payload);
                 return;
             case 2:     // L2CAP start
-                rxL2cap.Clear();
-                rxL2cap.AddRange(payload);
+                L.RxL2cap.Clear();
+                L.RxL2cap.AddRange(payload);
                 break;
             case 1:     // L2CAP continuation
-                rxL2cap.AddRange(payload);
+                L.RxL2cap.AddRange(payload);
                 break;
             }
-            if(rxL2cap.Count >= 4 && rxL2cap.Count >= 4 + (rxL2cap[0] | rxL2cap[1] << 8))
+            if(L.RxL2cap.Count >= 4 && L.RxL2cap.Count >= 4 + (L.RxL2cap[0] | L.RxL2cap[1] << 8))
             {
-                var cid = rxL2cap[2] | rxL2cap[3] << 8;
-                var data = rxL2cap.Skip(4).Take(rxL2cap[0] | rxL2cap[1] << 8).ToArray();
-                rxL2cap.Clear();
+                var cid = L.RxL2cap[2] | L.RxL2cap[3] << 8;
+                var data = L.RxL2cap.Skip(4).Take(L.RxL2cap[0] | L.RxL2cap[1] << 8).ToArray();
+                L.RxL2cap.Clear();
                 L2cap(cid, data);
             }
         }
@@ -289,7 +328,28 @@ namespace Antmicro.Renode.Peripherals.Parts
                 return;
             case 0x08:  // FEATURE_REQ
             case 0x0E:  // PERIPHERAL_FEATURE_REQ
-                Ctrl(0x09, 0x20, 0, 0, 0, 0, 0, 0, 0);
+                Ctrl(0x09, 0x21, 0, 0, 0, 0, 0, 0, 0);     // LE Encryption, Data Packet Length Extension
+                return;
+            case 0x04:  // LL_ENC_RSP: SKDs, IVs -> session key and IV
+            {
+                var skds = p.Skip(1).Take(8).ToArray();
+                var ivs = p.Skip(9).Take(4).ToArray();
+                var skd = BleCrypto.Reverse(L.Skdm.Concat(skds).ToArray());   // SKDs || SKDm, most significant first
+                L.SessionKey = BleCrypto.E(L.Ltk, skd);
+                L.Iv = L.Ivm.Concat(ivs).ToArray();
+                return;
+            }
+            case 0x05:  // LL_START_ENC_REQ (sent in the clear; the sketch encrypts from now on)
+                L.EncryptRx = true;
+                L.EncryptTx = true;
+                Ctrl(0x06);     // LL_START_ENC_RSP, encrypted
+                return;
+            case 0x06:  // LL_START_ENC_RSP from the sketch: the link is encrypted
+                EncryptionDone(true);
+                return;
+            case 0x0D:  // LL_REJECT_IND
+            case 0x11:  // LL_REJECT_EXT_IND
+                EncryptionDone(false);
                 return;
             case 0x14:  // LENGTH_REQ: 27 bytes, 328 us both ways
                 Ctrl(0x15, 27, 0, 0x48, 0x01, 27, 0, 0x48, 0x01);
@@ -318,34 +378,34 @@ namespace Antmicro.Renode.Peripherals.Parts
                 if(data.Length >= 2 && data[0] == 0x12)
                 {
                     var r = new byte[] { 0x13, data[1], 0x02, 0x00, 0x00, 0x00 };
-                    txQueue.Enqueue(Tuple.Create((byte)2, new byte[] { Lo(r.Length), Hi(r.Length), 0x05, 0x00 }.Concat(r).ToArray()));
+                    L.TxQueue.Enqueue(Tuple.Create((byte)2, new byte[] { Lo(r.Length), Hi(r.Length), 0x05, 0x00 }.Concat(r).ToArray()));
                 }
                 return;
-            case 0x0006:    // SMP: pairing not supported
-                if(data.Length >= 1 && data[0] == 0x01)
-                {
-                    var r = new byte[] { 0x05, 0x05 };
-                    txQueue.Enqueue(Tuple.Create((byte)2, new byte[] { Lo(r.Length), Hi(r.Length), 0x06, 0x00 }.Concat(r).ToArray()));
-                }
+            case 0x0006:    // SMP
+                HandleSmp(data);
                 return;
             }
         }
 
         private void Ctrl(params byte[] p)
         {
-            txQueue.Enqueue(Tuple.Create((byte)3, p));
+            L.TxQueue.Enqueue(Tuple.Create((byte)3, p));
         }
 
         // the next packet of the peer: the unacknowledged one again, the next queued one, or an empty PDU
         private byte[] NextPdu()
         {
-            if(lastSent == null && txQueue.Count > 0)
+            if(L.LastSent == null && L.TxQueue.Count > 0)
             {
-                lastSent = txQueue.Dequeue();
+                L.LastSent = L.TxQueue.Dequeue();
+                if(L.EncryptTx && L.LastSent.Item2.Length > 0)
+                {
+                    L.LastSent = Tuple.Create(L.LastSent.Item1, Encrypt(L.LastSent.Item1, L.LastSent.Item2));
+                }
             }
-            var llid = lastSent?.Item1 ?? 1;
-            var data = lastSent?.Item2 ?? new byte[0];
-            var header = (byte)(llid | nesn << 2 | sn << 3 | (txQueue.Count > 0 ? 0x10 : 0));
+            var llid = L.LastSent?.Item1 ?? 1;
+            var data = L.LastSent?.Item2 ?? new byte[0];
+            var header = (byte)(llid | L.Nesn << 2 | L.Sn << 3 | (L.TxQueue.Count > 0 ? 0x10 : 0));
             return new[] { header, (byte)data.Length }.Concat(data).ToArray();
         }
 
@@ -353,18 +413,72 @@ namespace Antmicro.Renode.Peripherals.Parts
         {
             this.Log(LogLevel.Info, "connection ended: {0}", why);
             centralLog.Append(why).Append('\n');
-            connection = null;
-            terminating = false;
-            ResetLinkLayer();
+            RemoveConnection(connection);
         }
 
-        private void ResetLinkLayer()
+        // ---- link-layer encryption (AES-CCM with the session key) ----
+
+        protected override void StartEncryption(byte[] key)
         {
-            sn = nesn = 0;
-            lastSent = null;
-            txQueue.Clear();
-            rxL2cap.Clear();
+            L.Ltk = key;
+            L.Skdm = new byte[8];
+            L.Ivm = new byte[4];
+            random.NextBytes(L.Skdm);
+            random.NextBytes(L.Ivm);
+            // LL_ENC_REQ: Rand 0 and EDIV 0 (LE Secure Connections), SKDm, IVm
+            Ctrl(new byte[] { 0x03 }.Concat(new byte[10]).Concat(L.Skdm).Concat(L.Ivm).ToArray());
+            centralLog.Append("LL_ENC_REQ\n");
         }
+
+        private byte[] Nonce(ulong counter, bool masterToSlave)
+        {
+            var n = new byte[13];
+            for(var i = 0; i < 5; i++)
+            {
+                n[i] = (byte)(counter >> (8 * i));
+            }
+            n[4] = (byte)((n[4] & 0x7F) | (masterToSlave ? 0x80 : 0));
+            Array.Copy(L.Iv, 0, n, 5, 8);
+            return n;
+        }
+
+        private byte[] Encrypt(byte llid, byte[] plain)
+        {
+            var nonce = Nonce(L.TxCounter++, true);
+            var cipher = new byte[plain.Length];
+            var tag = new byte[4];
+            using(var ccm = new System.Security.Cryptography.AesCcm(L.SessionKey))
+            {
+                ccm.Encrypt(nonce, plain, cipher, tag, new[] { (byte)(llid & 0xE3) });
+            }
+            return cipher.Concat(tag).ToArray();
+        }
+
+        private byte[] Decrypt(byte header, byte[] payload)
+        {
+            if(payload.Length < 4)
+            {
+                return null;
+            }
+            var nonce = Nonce(L.RxCounter++, false);
+            var cipher = payload.Take(payload.Length - 4).ToArray();
+            var plain = new byte[cipher.Length];
+            try
+            {
+                using(var ccm = new System.Security.Cryptography.AesCcm(L.SessionKey))
+                {
+                    ccm.Decrypt(nonce, cipher, payload.Skip(payload.Length - 4).ToArray(), plain, new[] { (byte)(header & 0xE3) });
+                }
+                return plain;
+            }
+            catch(System.Security.Cryptography.CryptographicException)
+            {
+                this.Log(LogLevel.Warning, "MIC failure on an encrypted packet from the sketch");
+                centralLog.Append("MIC failure\n");
+                return null;
+            }
+        }
+
 
         // ---- frames ----
 
@@ -382,7 +496,7 @@ namespace Antmicro.Renode.Peripherals.Parts
         private byte[] ConnectIndFrame()
         {
             var ll = new List<byte>();
-            ll.AddRange(BitConverter.GetBytes(0x50654A3Bu));        // access address
+            ll.AddRange(BitConverter.GetBytes(CentralAccessAddress));   // access address
             ll.AddRange(new byte[] { 0x56, 0x34, 0x12 });            // CRC init
             ll.Add(2);                                               // window size (2.5 ms)
             ll.AddRange(new byte[] { 0, 0 });                        // window offset
@@ -416,22 +530,40 @@ namespace Antmicro.Renode.Peripherals.Parts
             return name.Length == 0 ? new byte[0] : new[] { (byte)(name.Length + 1), (byte)0x09 }.Concat(name).ToArray();
         }
 
+        // the link-layer state of the connection being handled
+        private RadioConnection L => (RadioConnection)connection;
+
+        private class RadioConnection : Connection
+        {
+            public uint AccessAddress;
+            public readonly Queue<Tuple<byte, byte[]>> TxQueue = new Queue<Tuple<byte, byte[]>>();
+            public readonly List<byte> RxL2cap = new List<byte>();
+            public Tuple<byte, byte[]> LastSent;
+            public bool Terminating;
+            public int Sn, Nesn;
+            public bool EncryptTx, EncryptRx;
+            public ulong TxCounter, RxCounter;
+            public byte[] Ltk, Skdm, Ivm, SessionKey, Iv;
+            public double LastSketchTx = -1000;
+            public bool OurMoreData, SketchMoreData;
+        }
+
+        private RadioConnection ByAccessAddress(uint aa) =>
+            connections.Values.OfType<RadioConnection>().FirstOrDefault(c => c.AccessAddress == aa);
+
         private const uint AdvertisingAccessAddress = 0x8E89BED6;
+        private const uint CentralAccessAddress = 0x50654A3B;
 
         private readonly NRF52840_Radio radio;
         private readonly Queue<string> airLog = new Queue<string>();
-        private readonly Queue<Tuple<byte, byte[]>> txQueue = new Queue<Tuple<byte, byte[]>>();
-        private readonly List<byte> rxL2cap = new List<byte>();
-        private Tuple<byte, byte[]> lastSent;
+        private readonly LimitTimer deliverTimer;
+        private byte[] deliverFrame;
+        private uint deliverAccessAddress;
         private byte[] pendingRx;
         private byte[] sketchAddress;
         private bool sketchTxAdd;
         private bool connectRequested;
-        private bool terminating;
-        private int sn, nesn;
         private int injectIndex;
         private double lastInjection = -1000;
-        private double lastSketchTx = -1000;
-        private bool ourMoreData, sketchMoreData;
     }
 }

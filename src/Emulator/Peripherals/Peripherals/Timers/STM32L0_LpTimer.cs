@@ -318,7 +318,8 @@ namespace Antmicro.Renode.Peripherals.Timers
             }
 
             var autoReloadValue = GetValueAndLimit(out var autoReloadLimit);
-            if(compareValue >= autoReloadLimit)
+            // CMP equal to ARR is allowed (CMPM as the counter reaches ARR; mbed's low-power ticker uses 0xFFFF/0xFFFF)
+            if(compareValue > autoReloadLimit)
             {
                 this.Log(LogLevel.Warning, "Compare value ({0}) cannot be greater than auto reload limit ({1}). Compare value will be ignored", compareValue, autoReloadLimit);
                 compareTimer.Enabled = false;

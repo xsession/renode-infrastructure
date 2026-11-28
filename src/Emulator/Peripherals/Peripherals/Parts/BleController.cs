@@ -10,6 +10,7 @@ using System.Text;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
+using Antmicro.Renode.Time;
 
 namespace Antmicro.Renode.Peripherals.Parts
 {
@@ -29,7 +30,8 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// quotes, props r, w, n) and answers MTU exchange, discovery (read by group type, read by type, find
     /// information), read, read blob, write request/command; <see cref="PeerWrites"/> logs the writes.</item>
     /// <item>An emulated central connects to the sketch (the sketch as peripheral): <see cref="CentralConnect"/>,
-    /// <see cref="CentralRead"/>, <see cref="CentralWrite"/>, <see cref="CentralSubscribe"/>,
+    /// <see cref="CentralRead"/>, <see cref="CentralWrite"/>, <see cref="CentralSubscribe"/>, <see cref="CentralPair"/>
+    /// (LE Secure Connections Just Works with the controller's P-256, DHKey and LTK handling, then encryption),
     /// <see cref="CentralDisconnect"/>; results in <see cref="LastRead"/>, <see cref="Notifications"/>,
     /// <see cref="CentralLog"/>.</item>
     /// </list>
@@ -58,7 +60,10 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         public string AdvertisedServices => string.Join(",", ParseUuids(advData).Concat(ParseUuids(scanData)));
 
-        public bool Connected => connection != null;
+        public bool Connected => connections.Count > 0;
+
+        /// <summary>Open connections: handle, peer address and role, one per line.</summary>
+        public string Connections => string.Join("\n", connections.Values.Select(c => $"{c.Handle} {c.PeerAddress} {(c.LocalIsCentral ? "sketch-central" : "sketch-peripheral")}"));
 
         public string LastRead { get; private set; } = "";
 
@@ -72,15 +77,19 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         public virtual void Reset()
         {
+            Pairing = "none";
+            Encrypted = false;
+            expectedLtk = null;
+            smpKey = null;
             rx.Clear();
             Advertising = Scanning = false;
             advData = new byte[0];
             scanData = new byte[0];
             connection = null;
+            connections.Clear();
             peerIndex = 0;
             lastReport = -1;
             pendingOp = Op.None;
-            peerDb = null;
         }
 
         // ---- the emulated central (the sketch is the peripheral) ----
@@ -92,20 +101,40 @@ namespace Antmicro.Renode.Peripherals.Parts
                 this.Log(LogLevel.Warning, "CentralConnect: the sketch is not advertising");
             }
             Advertising = false;
-            connection = new Connection { Handle = 0x0041, PeerAddress = address, LocalIsCentral = false };
+            connection = AddConnection(new Connection { PeerAddress = address, LocalIsCentral = false });
             LeConnectionComplete(connection, role: 1);
             centralLog.Append("connected\n");
         }
 
         public virtual void CentralDisconnect()
         {
-            if(connection == null)
+            var c = CentralConnection;
+            if(c == null)
             {
                 return;
             }
-            Event(0x05, 0x00, Lo(connection.Handle), Hi(connection.Handle), 0x13);
-            connection = null;
+            Event(0x05, 0x00, Lo(c.Handle), Hi(c.Handle), 0x13);
+            RemoveConnection(c);
             centralLog.Append("disconnected\n");
+        }
+
+        /// <summary>The emulated central's connection to the sketch, if any.</summary>
+        protected Connection CentralConnection => connections.Values.FirstOrDefault(c => !c.LocalIsCentral);
+
+        protected Connection AddConnection(Connection c)
+        {
+            c.Handle = Enumerable.Range(0, 16).First(h => !connections.ContainsKey(h));
+            connections[c.Handle] = c;
+            return c;
+        }
+
+        protected void RemoveConnection(Connection c)
+        {
+            connections.Remove(c.Handle);
+            if(connection == c)
+            {
+                connection = connections.Values.FirstOrDefault();
+            }
         }
 
         /// <summary>Read the characteristic (uuid) of the sketch: Read By Type; the value lands in <see cref="LastRead"/>.</summary>
@@ -130,6 +159,11 @@ namespace Antmicro.Renode.Peripherals.Parts
         // find the characteristic's value handle by walking the characteristic declarations (0x2803), as a central does
         private void StartOp(Op op, string uuid, byte[] value)
         {
+            connection = CentralConnection;
+            if(connection == null)
+            {
+                return;
+            }
             pendingOp = op;
             pendingUuid = ParseUuid(uuid);
             pendingName = uuid;
@@ -187,7 +221,7 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         private void Command(ushort opcode, byte[] a)
         {
-            commandLog.Append($"{opcode:X4}\n");
+            commandLog.Append($"{machine.ElapsedVirtualTime.TimeElapsed.TotalMilliseconds:F1} {opcode:X4}\n");
             switch(opcode)
             {
             case 0x0C03:    // Reset
@@ -232,8 +266,8 @@ namespace Antmicro.Renode.Peripherals.Parts
                 if(peer != null)
                 {
                     Scanning = false;
-                    connection = new Connection { Handle = 0x0040, PeerAddress = addr, LocalIsCentral = true };
-                    peerDb = BuildDb();
+                    connection = AddConnection(new Connection { PeerAddress = addr, LocalIsCentral = true });
+                    connection.Db = BuildDb();
                     LeConnectionComplete(connection, role: 0);
                 }
                 return;
@@ -245,10 +279,10 @@ namespace Antmicro.Renode.Peripherals.Parts
             {
                 Status(opcode, 0);
                 var h = a.Length >= 2 ? a[0] | a[1] << 8 : 0;
-                if(connection != null && connection.Handle == h)
+                if(connections.TryGetValue(h, out var gone))
                 {
                     Event(0x05, 0x00, Lo(h), Hi(h), 0x16);
-                    connection = null;
+                    RemoveConnection(gone);
                 }
                 return;
             }
@@ -257,6 +291,50 @@ namespace Antmicro.Renode.Peripherals.Parts
                 return;
             case 0x2013:    // LE Connection Update
                 Status(opcode, 0);
+                return;
+            case 0x2025:    // LE Read Local P-256 Public Key
+            {
+                Status(opcode, 0);
+                hostKey?.Dispose();
+                hostKey = BleCrypto.NewKey(out var x, out var y);
+                Event(0x3E, new byte[] { 0x08, 0x00 }.Concat(BleCrypto.Reverse(x)).Concat(BleCrypto.Reverse(y)).ToArray());
+                return;
+            }
+            case 0x2026:    // LE Generate DHKey
+            {
+                Status(opcode, 0);
+                byte status = 0;
+                var key = new byte[32];
+                try
+                {
+                    key = BleCrypto.DhKey(hostKey, BleCrypto.Reverse(a.Take(32).ToArray()), BleCrypto.Reverse(a.Skip(32).Take(32).ToArray()));
+                }
+                catch(Exception)
+                {
+                    status = 0x12;  // invalid parameters
+                }
+                Event(0x3E, new byte[] { 0x09, status }.Concat(BleCrypto.Reverse(key)).ToArray());
+                return;
+            }
+            case 0x2017:    // LE Encrypt: key and data least significant byte first
+            {
+                var c = BleCrypto.E(BleCrypto.Reverse(a.Take(16).ToArray()), BleCrypto.Reverse(a.Skip(16).Take(16).ToArray()));
+                Complete(opcode, new byte[] { 0 }.Concat(BleCrypto.Reverse(c)).ToArray());
+                return;
+            }
+            case 0x201A:    // LE Long Term Key Request Reply
+            {
+                Complete(opcode, 0, a.ElementAtOrDefault(0), a.ElementAtOrDefault(1));
+                var key = BleCrypto.Reverse(a.Skip(2).Take(16).ToArray());
+                var ok = expectedLtk != null && key.SequenceEqual(expectedLtk);
+                Event(0x08, ok ? (byte)0 : (byte)0x06, a.ElementAtOrDefault(0), a.ElementAtOrDefault(1), ok ? (byte)1 : (byte)0);
+                EncryptionDone(ok);
+                return;
+            }
+            case 0x201B:    // LE Long Term Key Request Negative Reply
+                Complete(opcode, 0, a.ElementAtOrDefault(0), a.ElementAtOrDefault(1));
+                Event(0x08, 0x06, a.ElementAtOrDefault(0), a.ElementAtOrDefault(1), 0);
+                EncryptionDone(false);
                 return;
             case 0x2018:    // LE Rand
             {
@@ -274,16 +352,168 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         private void Acl(int handle, byte[] l2cap)
         {
-            if(l2cap.Length < 4 || connection == null)
+            if(l2cap.Length < 4 || !connections.TryGetValue(handle, out var c))
             {
                 return;
             }
+            connection = c;
             var cid = l2cap[2] | l2cap[3] << 8;
+            if(cid == 0x0006)
+            {
+                HandleSmp(l2cap.Skip(4).ToArray());
+                return;
+            }
             if(cid != 0x0004)
             {
-                return;     // L2CAP signalling (connection parameter update requests) and SMP are not answered
+                return;     // L2CAP signalling (connection parameter update requests) is not answered
             }
             HandleAtt(l2cap.Skip(4).ToArray());
+        }
+
+        // ---- security: the emulated central pairs with the sketch (LE Secure Connections, Just Works) ----
+
+        /// <summary>Pair with the sketch (the emulated central initiates LE Secure Connections pairing, then
+        /// encryption); <see cref="Pairing"/> tells the outcome.</summary>
+        public void CentralPair()
+        {
+            connection = CentralConnection;
+            if(connection == null)
+            {
+                return;
+            }
+            smpKey?.Dispose();
+            smpKey = BleCrypto.NewKey(out pkaX, out pkaY);
+            na = new byte[16];
+            random.NextBytes(na);
+            // IO capability NoInputNoOutput, no OOB, bonding + secure connections, 16-byte keys, ID key distribution
+            pairingRequest = new byte[] { 0x01, 0x03, 0x00, 0x09, 0x10, 0x02, 0x02 };
+            Pairing = "pairing";
+            centralLog.Append("pairing request\n");
+            SendL2cap(0x0006, pairingRequest);
+        }
+
+        /// <summary>The sketch's Bluetooth address (the controller's BD_ADDR here).</summary>
+        protected virtual string SketchAddress => Address;
+
+        /// <summary>none, pairing, paired (encrypted), or failed: reason.</summary>
+        /// <summary>
+        /// How long the emulated central waits before sending its DHKey check (Ea). Hosts that compute the pairing
+        /// functions with many slow HCI LE Encrypt round trips (the UNO R4 WiFi over AT commands) are still busy with
+        /// g2 when an immediate check arrives; ArduinoBLE then handles it re-entrantly and gets Eb wrong.
+        /// </summary>
+        public int DhKeyCheckDelayMicroseconds { get; set; }
+
+        public string Pairing { get; private set; } = "none";
+
+        public bool Encrypted { get; protected set; }
+
+        protected void HandleSmp(byte[] p)
+        {
+            if(p.Length == 0 || smpKey == null)
+            {
+                return;
+            }
+            try
+            {
+                switch(p[0])
+                {
+                case 0x02:      // Pairing Response: send our public key
+                    pairingResponse = p.ToArray();
+                    centralLog.Append("pairing response ").Append(string.Concat(p.Select(x => x.ToString("X2")))).Append('\n');
+                    SendL2cap(0x0006, new byte[] { 0x0C }.Concat(BleCrypto.Reverse(pkaX)).Concat(BleCrypto.Reverse(pkaY)).ToArray());
+                    break;
+                case 0x0C:      // Pairing Public Key of the sketch
+                    pkbX = BleCrypto.Reverse(p.Skip(1).Take(32).ToArray());
+                    pkbY = BleCrypto.Reverse(p.Skip(33).Take(32).ToArray());
+                    dhKey = BleCrypto.DhKey(smpKey, pkbX, pkbY);
+                    break;
+                case 0x03:      // Pairing Confirm Cb: answer with our random Na
+                    cb = BleCrypto.Reverse(p.Skip(1).Take(16).ToArray());
+                    SendL2cap(0x0006, new byte[] { 0x04 }.Concat(BleCrypto.Reverse(na)).ToArray());
+                    break;
+                case 0x04:      // Pairing Random Nb: check Cb, then DHKey check Ea
+                {
+                    nb = BleCrypto.Reverse(p.Skip(1).Take(16).ToArray());
+                    if(cb != null && !BleCrypto.F4(pkbX, pkaX, nb, 0).SequenceEqual(cb))
+                    {
+                        FailPairing(0x04, "confirm value mismatch");
+                        return;
+                    }
+                    var a = BleCrypto.Address(connection.PeerAddress);
+                    var b = BleCrypto.Address(SketchAddress);
+                    BleCrypto.F5(dhKey, na, nb, a, b, out macKey, out ltk);
+                    var ioCapA = new[] { pairingRequest[3], pairingRequest[2], pairingRequest[1] };
+                    var ea = BleCrypto.F6(macKey, na, nb, new byte[16], ioCapA, a, b);
+                    var check = new byte[] { 0x0D }.Concat(BleCrypto.Reverse(ea)).ToArray();
+                    if(DhKeyCheckDelayMicroseconds > 0)
+                    {
+                        var target = connection;
+                        machine.ScheduleAction(TimeInterval.FromMicroseconds((ulong)DhKeyCheckDelayMicroseconds), _ =>
+                        {
+                            if(connections.ContainsValue(target))
+                            {
+                                connection = target;
+                                SendL2cap(0x0006, check);
+                            }
+                        });
+                    }
+                    else
+                    {
+                        SendL2cap(0x0006, check);
+                    }
+                    break;
+                }
+                case 0x0D:      // DHKey check Eb: verify, then start encryption with the LTK
+                {
+                    var eb = BleCrypto.Reverse(p.Skip(1).Take(16).ToArray());
+                    var a = BleCrypto.Address(connection.PeerAddress);
+                    var b = BleCrypto.Address(SketchAddress);
+                    var r = pairingResponse ?? new byte[7];
+                    var ioCapB = new[] { r[3], r[2], r[1] };
+                    var expectedEb = BleCrypto.F6(macKey, nb, na, new byte[16], ioCapB, b, a);
+                    if(!expectedEb.SequenceEqual(eb))
+                    {
+                        string H(byte[] v) => string.Concat(v.Select(x => x.ToString("X2")));
+                        centralLog.Append($"DHKey check: got {H(p)}, expected {H(BleCrypto.Reverse(expectedEb))} mackey {H(macKey)} na {H(na)} nb {H(nb)} a {H(a)} b {H(b)} dhkey {H(dhKey)}\n");
+                        FailPairing(0x0B, "DHKey check mismatch");
+                        return;
+                    }
+                    centralLog.Append("keys agreed\n");
+                    StartEncryption(ltk);
+                    break;
+                }
+                case 0x05:      // Pairing Failed
+                    Pairing = $"failed: 0x{p.ElementAtOrDefault(1):X2}";
+                    centralLog.Append(Pairing).Append('\n');
+                    break;
+                }
+            }
+            catch(Exception e)
+            {
+                FailPairing(0x08, e.Message);
+            }
+        }
+
+        private void FailPairing(byte reason, string why)
+        {
+            Pairing = "failed: " + why;
+            centralLog.Append(Pairing).Append('\n');
+            SendL2cap(0x0006, new byte[] { 0x05, reason });
+        }
+
+        /// <summary>The emulated central starts encryption with the agreed key: the sketch's host is asked for the LTK
+        /// (LE Long Term Key Request); a matching reply encrypts the link.</summary>
+        protected virtual void StartEncryption(byte[] key)
+        {
+            expectedLtk = key;
+            Event(0x3E, 0x05, Lo(connection.Handle), Hi(connection.Handle), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
+
+        protected void EncryptionDone(bool ok)
+        {
+            Encrypted = ok;
+            Pairing = ok ? "paired" : "failed: key mismatch";
+            centralLog.Append(ok ? "encrypted\n" : "encryption failed\n");
         }
 
         /// <summary>An ATT PDU from the sketch: the peer's server answers it when the sketch is the central, the
@@ -395,7 +625,7 @@ namespace Antmicro.Renode.Peripherals.Parts
         // the peer's ATT server (the sketch is the central)
         private void PeerServer(byte[] pdu)
         {
-            var db = peerDb ?? (peerDb = BuildDb());
+            var db = connection.Db ?? (connection.Db = BuildDb());
             int U16(int i) => pdu.Length > i + 1 ? pdu[i] | pdu[i + 1] << 8 : 0;
             switch(pdu[0])
             {
@@ -627,15 +857,21 @@ namespace Antmicro.Renode.Peripherals.Parts
         }
 
         /// <summary>Send an ATT PDU to the sketch over the connection (HCI ACL data here).</summary>
-        protected virtual void SendAtt(params byte[] att)
+        protected void SendAtt(params byte[] att)
+        {
+            SendL2cap(0x0004, att);
+        }
+
+        /// <summary>Send an L2CAP payload on a channel (ATT 4, SMP 6) to the sketch (HCI ACL data here).</summary>
+        protected virtual void SendL2cap(int cid, byte[] payload)
         {
             if(connection == null)
             {
                 return;
             }
             var h = connection.Handle | 0x2000;
-            var p = new List<byte> { 0x02, Lo(h), Hi(h), Lo(att.Length + 4), Hi(att.Length + 4), Lo(att.Length), Hi(att.Length), 0x04, 0x00 };
-            p.AddRange(att);
+            var p = new List<byte> { 0x02, Lo(h), Hi(h), Lo(payload.Length + 4), Hi(payload.Length + 4), Lo(payload.Length), Hi(payload.Length), Lo(cid), Hi(cid) };
+            p.AddRange(payload);
             rx.Add(p.ToArray());
         }
 
@@ -652,7 +888,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             Event(0x0F, status, 0x01, Lo(opcode), Hi(opcode));
         }
 
-        private void Event(byte code, params byte[] parameters)
+        protected void Event(byte code, params byte[] parameters)
         {
             rx.Add(new byte[] { 0x04, code, (byte)parameters.Length }.Concat(parameters).ToArray());
         }
@@ -761,6 +997,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             public int Handle;
             public string PeerAddress;
             public bool LocalIsCentral;
+            public List<Attribute> Db;
         }
 
         protected readonly IMachine machine;
@@ -769,13 +1006,16 @@ namespace Antmicro.Renode.Peripherals.Parts
         private readonly StringBuilder peerWrites = new StringBuilder();
         protected readonly StringBuilder centralLog = new StringBuilder();
         private readonly StringBuilder commandLog = new StringBuilder();
-        private readonly Random random = new Random(1);
+        protected readonly Random random = new Random(1);
         protected byte[] advData, scanData;
+        // the connection being handled now (the one a packet came on, or the emulated central's for its operations)
         protected Connection connection;
-        protected List<Attribute> peerDb;
+        protected readonly Dictionary<int, Connection> connections = new Dictionary<int, Connection>();
         private int peerIndex;
         private double lastReport;
         private Op pendingOp;
+        private System.Security.Cryptography.ECDiffieHellman hostKey, smpKey;
+        private byte[] pkaX, pkaY, pkbX, pkbY, dhKey, na, nb, cb, macKey, ltk, expectedLtk, pairingRequest, pairingResponse;
         private byte[] pendingUuid, pendingValue;
         private string pendingName;
     }

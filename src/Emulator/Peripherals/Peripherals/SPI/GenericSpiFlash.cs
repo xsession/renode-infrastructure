@@ -186,6 +186,10 @@ namespace Antmicro.Renode.Peripherals.SPI
             // QE is bit 6 of Status Register 1
             jedecParameter.JedecPacket.QuadEnableRequirements = 0b10;
 
+            // 16th DWORD: soft reset with 0x66 then 0x99 (both handled here); mbed's QSPIF driver needs a reset method
+            jedecParameter.JedecPacket.SoftResetAndRescueSequence = 0b010000;
+            jedecParameter.JedecPacket.DWSize = System.Math.Max(jedecParameter.JedecPacket.DWSize, 16u);
+
             SFDPSignature = (new SFDPData(
                     new KeyValuePair<uint, JedecParameter>(0x18u, jedecParameter)
             )).Bytes;

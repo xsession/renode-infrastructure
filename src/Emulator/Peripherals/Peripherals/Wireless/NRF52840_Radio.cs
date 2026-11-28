@@ -93,6 +93,9 @@ namespace Antmicro.Renode.Peripherals.Wireless
         /// <see cref="ReceiveFrame"/> now.</summary>
         public event Action<NRF52840_Radio> RxStarted;
 
+        /// <summary>The receiver is enabled (RXIDLE or RX): a frame handed in now is received rather than queued.</summary>
+        public bool Receiving => radioState == State.RxIdle || radioState == State.Rx;
+
         /// <summary>The access address the receiver listens on (BASE0/PREFIX0 for logical address 0).</summary>
         public uint AccessAddress
         {
