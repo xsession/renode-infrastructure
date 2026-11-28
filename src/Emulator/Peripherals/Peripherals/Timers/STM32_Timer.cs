@@ -250,7 +250,7 @@ namespace Antmicro.Renode.Peripherals.Timers
                     .WithFlag(2, valueProviderCallback: _ => channels[1].InterruptEnable, writeCallback: (_, val) => WriteCaptureCompareInterruptEnable(1, val), name: "Capture/Compare 2 interrupt enable (CC2IE)")
                     .WithFlag(3, valueProviderCallback: _ => channels[2].InterruptEnable, writeCallback: (_, val) => WriteCaptureCompareInterruptEnable(2, val), name: "Capture/Compare 3 interrupt enable (CC3IE)")
                     .WithFlag(4, valueProviderCallback: _ => channels[3].InterruptEnable, writeCallback: (_, val) => WriteCaptureCompareInterruptEnable(3, val), name: "Capture/Compare 4 interrupt enable (CC4IE)")
-                    .WithReservedBits(5, 1)
+                    .WithFlag(5, out commutationInterruptEnable, name: "COM interrupt enable (COMIE)")
                     .WithFlag(6, out triggerInterruptEnable,  name: "Trigger interrupt enable (TIE)")
                     .WithReservedBits(7, 1)
                     .WithFlag(8, out updateDmaRequestEnable, name: "Update DMA request enable (UDE)")
@@ -282,7 +282,7 @@ namespace Antmicro.Renode.Peripherals.Timers
                     .WithFlag(2, FieldMode.Read | FieldMode.WriteZeroToClear, writeCallback: (_, val) => ClaimCaptureCompareInterrupt(1, val), valueProviderCallback: _ => channels[1].InterruptFlag, name: "Capture/Compare 2 interrupt flag (CC2IF)")
                     .WithFlag(3, FieldMode.Read | FieldMode.WriteZeroToClear, writeCallback: (_, val) => ClaimCaptureCompareInterrupt(2, val), valueProviderCallback: _ => channels[2].InterruptFlag, name: "Capture/Compare 3 interrupt flag (CC3IF)")
                     .WithFlag(4, FieldMode.Read | FieldMode.WriteZeroToClear, writeCallback: (_, val) => ClaimCaptureCompareInterrupt(3, val), valueProviderCallback: _ => channels[3].InterruptFlag, name: "Capture/Compare 4 interrupt flag (CC4IF)")
-                    .WithTaggedFlag("COM interrupt flag (COMIF)", 5, silent: true)
+                    .WithFlag(5, out commutationInterruptFlag, FieldMode.Read | FieldMode.WriteZeroToClear, name: "COM interrupt flag (COMIF)")
                     .WithFlag(6, out triggerInterruptFlag, FieldMode.Read | FieldMode.WriteZeroToClear, name: "Trigger interrupt flag (TIF)")
                     .WithTaggedFlag("Break interrupt flag (BIF)", 7, silent: true)
                     .WithTaggedFlag("Break 2 interrupt flag (B2IF)", 8, silent: true)
@@ -342,7 +342,10 @@ namespace Antmicro.Renode.Peripherals.Timers
                     .WithTag("Capture/compare 2 generation (CC2G)", 2, 1)
                     .WithTag("Capture/compare 3 generation (CC3G)", 3, 1)
                     .WithTag("Capture/compare 4 generation (CC4G)", 4, 1)
-                    .WithTaggedFlag("Capture/compare update generation (COMG)", 5)
+                    // COM event: the capture/compare control bits take effect when written (CCPC preload is not
+                    // modelled), so only the flag and its interrupt are generated here
+                    .WithFlag(5, FieldMode.Write, writeCallback: (_, val) => { if(val) { commutationInterruptFlag.Value = true; } },
+                        name: "Capture/compare update generation (COMG)")
                     .WithTag("Trigger generation (TG)", 6, 1)
                     .WithReservedBits(7, 25)
                     .WithWriteCallback((_, __) => UpdateInterrupts())
@@ -844,12 +847,13 @@ namespace Antmicro.Renode.Peripherals.Timers
 
             var updateIrq = updateInterruptFlag & updateInterruptEnable.Value;
             var triggerIrq = triggerInterruptFlag.Value & triggerInterruptEnable.Value;
+            var commutationIrq = commutationInterruptFlag.Value & commutationInterruptEnable.Value;
 
-            IRQ.Set(ccIrq || updateIrq || triggerIrq);
+            IRQ.Set(ccIrq || updateIrq || triggerIrq || commutationIrq);
             BreakInterrupt.Set(false);
             UpdateInterrupt.Set(updateIrq);
             TriggerInterrupt.Set(triggerIrq);
-            CommutationInterrupt.Set(false);
+            CommutationInterrupt.Set(commutationIrq);
             CaptureCompareInterrupt.Set(ccIrq);
         }
 
@@ -889,6 +893,8 @@ namespace Antmicro.Renode.Peripherals.Timers
         private readonly IFlagRegisterField autoReloadPreloadEnable;
         private readonly IFlagRegisterField timerInput1Selection;
         private readonly IFlagRegisterField triggerInterruptEnable;
+        private readonly IFlagRegisterField commutationInterruptEnable;
+        private readonly IFlagRegisterField commutationInterruptFlag;
         private readonly IFlagRegisterField triggerInterruptFlag;
         private readonly IEnumRegisterField<TriggerSelection> triggerSelection;
         private readonly IEnumRegisterField<SlaveModeSelection> slaveModeSelection;
