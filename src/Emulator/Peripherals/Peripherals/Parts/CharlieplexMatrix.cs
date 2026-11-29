@@ -30,7 +30,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// line drives low; scanning firmware lights one LED at a time, so <see cref="Frame"/> shows the LEDs that were on
     /// within the last <see cref="PersistenceMs"/> ms ('#' on, '.' off, rows separated by '/'), as the eye sees them.
     /// </summary>
-    public class CharlieplexMatrix : IPeripheral
+    public class CharlieplexMatrix : IPeripheral, Video.IDisplayFrameSource
     {
         public CharlieplexMatrix(IMachine machine, int rows, int columns, string lines, string leds,
             IPinDriveSource port0, IPinDriveSource port1 = null, IPinDriveSource port2 = null)
@@ -100,6 +100,25 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         /// <summary>Number of LEDs on (within the persistence time).</summary>
         public int LitCount => Frame.Count(ch => ch == '#');
+
+        public int FrameWidth => columns;
+
+        public int FrameHeight => rows;
+
+        public bool FrameIsGrey => true;
+
+        /// <summary>The matrix as the eye sees it (see <see cref="Frame"/>), one grey byte per LED, for
+        /// <see cref="Video.DisplayFrame"/>.</summary>
+        public byte[] RenderFrame()
+        {
+            var text = Frame.Replace("/", "");
+            var frame = new byte[rows * columns];
+            for(var i = 0; i < frame.Length && i < text.Length; i++)
+            {
+                frame[i] = text[i] == '#' ? (byte)255 : (byte)0;
+            }
+            return frame;
+        }
 
         public bool IsLit(int row, int column) => Frame.Split('/')[row][column] == '#';
 

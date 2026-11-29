@@ -15,15 +15,19 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// a high pulse of about 0.4 µs (0) or 0.8 µs (1) in a 1.25 µs slot (threshold <see cref="Threshold"/>,
     /// 0.6 µs); a low time over 50 µs latches. Every LED takes the first 24 bits (G, R, B, MSB first; RGBW
     /// chains 32 bits with <c>bytesPerLed: 4</c>) and passes the rest on. <see cref="Color"/> gives an LED as
-    /// RRGGBB; <see cref="Colors"/> all of them; <see cref="Frames"/> counts latches.
+    /// RRGGBB; <see cref="Colors"/> all of them; <see cref="Frames"/> counts latches. As a picture (for
+    /// <see cref="Video.DisplayFrame"/>) the chain is <c>columns</c> LEDs wide (default: one row), row after row,
+    /// every other row reversed when <c>serpentine</c> (as many matrix boards are wired).
     /// </summary>
-    public class WS2812 : IGPIOReceiver
+    public class WS2812 : IGPIOReceiver, Video.IDisplayFrameSource
     {
-        public WS2812(IMachine machine, int count = 8, int bytesPerLed = 3)
+        public WS2812(IMachine machine, int count = 8, int bytesPerLed = 3, int columns = 0, bool serpentine = false)
         {
             this.machine = machine;
             Count = count;
             this.bytesPerLed = bytesPerLed;
+            this.columns = columns > 0 ? columns : count;
+            this.serpentine = serpentine;
             shown = new byte[count * bytesPerLed];
             Reset();
         }
@@ -103,6 +107,33 @@ namespace Antmicro.Renode.Peripherals.Parts
             });
         }
 
+        public int FrameWidth => columns;
+
+        public int FrameHeight => (Count + columns - 1) / columns;
+
+        public bool FrameIsGrey => false;
+
+        /// <summary>The LEDs as R, G, B bytes, laid out <c>columns</c> wide.</summary>
+        public byte[] RenderFrame()
+        {
+            var frame = new byte[FrameWidth * FrameHeight * 3];
+            for(var n = 0; n < Count; n++)
+            {
+                var row = n / columns;
+                var column = n % columns;
+                if(serpentine && (row & 1) == 1)
+                {
+                    column = columns - 1 - column;
+                }
+                var o = n * bytesPerLed;
+                var j = (row * columns + column) * 3;
+                frame[j] = shown[o + 1];
+                frame[j + 1] = shown[o];
+                frame[j + 2] = shown[o + 2];
+            }
+            return frame;
+        }
+
         private void Latch()
         {
             var full = bits / (8 * bytesPerLed) * bytesPerLed;
@@ -115,6 +146,8 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         private readonly IMachine machine;
         private readonly int bytesPerLed;
+        private readonly int columns;
+        private readonly bool serpentine;
         private readonly byte[] shown;
         private byte[] buffer;
         private int bits;

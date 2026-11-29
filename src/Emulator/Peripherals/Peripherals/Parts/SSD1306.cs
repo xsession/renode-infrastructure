@@ -25,7 +25,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// <see cref="Pixel"/>, <see cref="LitPixels"/>, <see cref="Render"/> (text art with the panel's remapping)
     /// show what is on the panel.
     /// </summary>
-    public class SSD1306 : II2CPeripheral, ISPIPeripheral, IGPIOReceiver
+    public class SSD1306 : II2CPeripheral, ISPIPeripheral, IGPIOReceiver, Video.IDisplayFrameSource
     {
         public SSD1306(IMachine machine, int width = 128, int height = 64)
         {
@@ -114,6 +114,26 @@ namespace Antmicro.Renode.Peripherals.Parts
         }
 
         // ---- display contents ----
+
+        public int FrameWidth => Width;
+
+        public int FrameHeight => Height;
+
+        public bool FrameIsGrey => true;
+
+        /// <summary>The panel as grey bytes (0 or 255), for <see cref="Video.DisplayFrame"/>.</summary>
+        public byte[] RenderFrame()
+        {
+            var frame = new byte[Width * Height];
+            for(var y = 0; y < Height; y++)
+            {
+                for(var x = 0; x < Width; x++)
+                {
+                    frame[y * Width + x] = Pixel(x, y) ? (byte)255 : (byte)0;
+                }
+            }
+            return frame;
+        }
 
         public bool Pixel(int x, int y)
         {

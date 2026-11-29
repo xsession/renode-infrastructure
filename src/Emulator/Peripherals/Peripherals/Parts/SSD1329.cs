@@ -29,7 +29,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// <see cref="Text"/> (5x7 characters read back from the panel, after <see cref="LoadFont"/>) show the panel.</item>
     /// </list>
     /// </summary>
-    public class SSD1329 : ISPIPeripheral, IGPIOReceiver, IPeripheral
+    public class SSD1329 : ISPIPeripheral, IGPIOReceiver, IPeripheral, Video.IDisplayFrameSource
     {
         public SSD1329(int width = 128, int height = 96)
         {
@@ -91,6 +91,26 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         public void FinishTransmission()
         {
+        }
+
+        public int FrameWidth => Width;
+
+        public int FrameHeight => Height;
+
+        public bool FrameIsGrey => true;
+
+        /// <summary>The panel as grey bytes (0-255), for <see cref="Video.DisplayFrame"/>.</summary>
+        public byte[] RenderFrame()
+        {
+            var frame = new byte[Width * Height];
+            for(var y = 0; y < Height; y++)
+            {
+                for(var x = 0; x < Width; x++)
+                {
+                    frame[y * Width + x] = (byte)(Pixel(x, y) * 17);
+                }
+            }
+            return frame;
         }
 
         /// <summary>Grey level 0-15 of pixel (x, y) as the panel shows it.</summary>
