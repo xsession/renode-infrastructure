@@ -135,14 +135,19 @@ namespace Antmicro.Renode.Peripherals.Parts
             return frame;
         }
 
+        /// <summary>The glass is mounted turned 180 degrees, as on the common modules (see <see cref="Pixel"/>).</summary>
+        public bool GlassRotated { get; set; } = true;
+
         public bool Pixel(int x, int y)
         {
             if(x < 0 || x >= Width || y < 0 || y >= Height)
             {
                 return false;
             }
-            var col = segRemap ? 127 - x : x;
-            var row = comReverse ? (Height - 1 - y) : y;
+            // The usual 128x64 modules mount the glass turned 180 degrees: drivers send A1/C8 to see RAM column 0
+            // and page 0 at the top left. GlassRotated (the default) shows the picture that way up.
+            var col = segRemap != GlassRotated ? 127 - x : x;
+            var row = comReverse != GlassRotated ? (Height - 1 - y) : y;
             row = (row + startLine) % 64;
             var on = (gddram[(row / 8) * 128 + col] >> (row % 8) & 1) != 0;
             if(entireOn)
