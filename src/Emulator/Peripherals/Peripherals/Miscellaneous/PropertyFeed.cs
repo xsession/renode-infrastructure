@@ -22,8 +22,10 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
     /// feed: Miscellaneous.PropertyFeed @ sysbus 0xF0800000
     ///     targets: "sysbus.i2c1.hts221.Temperature, sysbus.i2c1.hts221.Humidity, sysbus.i2c1.lps22hb.Pressure*0.01"
     /// </code>
-    /// A target is a peripheral path, a dot and a property name, optionally "*scale". Reading a slot returns the
-    /// last value written.
+    /// A target is a peripheral path, a dot and a property name, optionally "*scale". It can also name a method with
+    /// its leading arguments, which is called with them and the value: "sysbus.adc0.SetChannelVoltage(2)" calls
+    /// SetChannelVoltage(2, value) (for models that take inputs through a method, like the MSPM0 ADC's channel
+    /// voltages). Reading a slot returns the last value written.
     /// </summary>
     public class PropertyFeed : IDoubleWordPeripheral, IKnownSize
     {
@@ -40,12 +42,21 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     scale = double.Parse(text.Substring(star + 1), System.Globalization.CultureInfo.InvariantCulture);
                     text = text.Substring(0, star).Trim();
                 }
+                string[] arguments = null;
+                var open = text.IndexOf('(');
+                if(open > 0 && text.EndsWith(")"))
+                {
+                    arguments = text.Substring(open + 1, text.Length - open - 2)
+                        .Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)
+                        .SelectMany(a => a.Split(new[] { ':' }, StringSplitOptions.RemoveEmptyEntries)).ToArray();
+                    text = text.Substring(0, open).Trim();
+                }
                 var dot = text.LastIndexOf('.');
                 if(dot <= 0)
                 {
-                    throw new ConstructionException($"feed target {t}: expected <peripheral path>.<property>");
+                    throw new ConstructionException($"feed target {t}: expected <peripheral path>.<property> or .<method>(<args>)");
                 }
-                return new Target { Path = text.Substring(0, dot), Name = text.Substring(dot + 1), Scale = scale };
+                return new Target { Path = text.Substring(0, dot), Name = text.Substring(dot + 1), Scale = scale, Arguments = arguments };
             }).ToArray();
             values = new uint[this.targets.Length];
         }
@@ -70,13 +81,26 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             }
             values[slot] = value;
             var target = targets[slot];
-            if(target.Property == null && !Resolve(target))
+            if(target.Property == null && target.Method == null && !Resolve(target))
             {
                 return;
             }
             var number = BitConverter.ToSingle(BitConverter.GetBytes(value), 0) * target.Scale;
             try
             {
+                if(target.Method != null)
+                {
+                    var parameters = target.Method.GetParameters();
+                    var call = new object[parameters.Length];
+                    for(var i = 0; i < target.Arguments.Length; i++)
+                    {
+                        call[i] = Convert.ChangeType(double.Parse(target.Arguments[i], System.Globalization.CultureInfo.InvariantCulture),
+                                                     parameters[i].ParameterType);
+                    }
+                    call[parameters.Length - 1] = Convert.ChangeType(number, parameters[parameters.Length - 1].ParameterType);
+                    target.Method.Invoke(target.Owner, call);
+                    return;
+                }
                 target.Property.SetValue(target.Owner, Convert.ChangeType(number, target.Property.PropertyType), null);
             }
             catch(Exception e)
@@ -93,6 +117,20 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             {
                 this.Log(LogLevel.Warning, "feed target {0}: no such peripheral", target.Path);
                 return false;
+            }
+            if(target.Arguments != null)
+            {
+                var method = owner.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                    .FirstOrDefault(m => m.Name == target.Name && m.GetParameters().Length == target.Arguments.Length + 1);
+                if(method == null)
+                {
+                    this.Log(LogLevel.Warning, "feed target {0}: no method {1} with {2} parameters", target.Path, target.Name,
+                             target.Arguments.Length + 1);
+                    return false;
+                }
+                target.Owner = owner;
+                target.Method = method;
+                return true;
             }
             var property = owner.GetType().GetProperty(target.Name, BindingFlags.Public | BindingFlags.Instance);
             if(property == null || !property.CanWrite)
@@ -116,6 +154,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
             public double Scale;
             public IPeripheral Owner;
             public PropertyInfo Property;
+            public MethodInfo Method;
+            public string[] Arguments;
         }
     }
 }
