@@ -30,6 +30,9 @@ namespace Antmicro.Renode.Peripherals.MSPM0
     /// keeps being triggered while the condition holds). The LIN counter, IrDA, Manchester,
     /// RS-485/DALI/smart-card modes, address match, CTS/RTS and the glitch filters are stored
     /// only. Pins: characters use the IUART interface (terminals, hubs), not the TX/RX pins.
+    /// Received characters come in at most one per character time (<see cref="PaceReceive"/>): a hub or
+    /// terminal that hands over several at once (bytes sent within one synchronisation quantum) does not
+    /// overrun a FIFO that real line timing would not overrun.
     /// </summary>
     public class MSPM0_UART : MSPM0_Peripheral, IUART
     {
@@ -40,6 +43,9 @@ namespace Antmicro.Renode.Peripherals.MSPM0
             shifter.LimitReached += ShiftDone;
             timeout = new LimitTimer(machine.ClockSource, 1000000000, this, "rtout", limit: 1, direction: Direction.Ascending,
                 workMode: WorkMode.OneShot, eventEnabled: true);
+            receiver = new LimitTimer(machine.ClockSource, 1000000000, this, "rx", limit: 1000000000, direction: Direction.Ascending,
+                workMode: WorkMode.OneShot, eventEnabled: true);
+            receiver.LimitReached += ReceiveNextOnLine;
             timeout.LimitReached += () =>
             {
                 if(rxFifo.Count > 0)
@@ -70,14 +76,49 @@ namespace Antmicro.Renode.Peripherals.MSPM0
         public Bits StopBits => Bit(lcrh, 3) ? Bits.Two : Bits.One;
         public Parity ParityBit => !Bit(lcrh, 1) ? Parity.None : Bit(lcrh, 6) ? (Bit(lcrh, 2) ? Parity.Forced0 : Parity.Forced1) : Bit(lcrh, 2) ? Parity.Even : Parity.Odd;
 
+        /// <summary>Deliver received characters one character time apart (default); false: as they come.</summary>
+        public bool PaceReceive { get; set; } = true;
+
         public void WriteChar(byte value)
         {
             if(Bit(ctl0, 2))
             {
                 return;     // loopback: RX pin ignored
             }
-            Receive(value, pendingErrors);
+            var errors = pendingErrors;
             pendingErrors = 0;
+            if(!PaceReceive)
+            {
+                Receive(value, errors);
+                return;
+            }
+            if(receiving)
+            {
+                line.Enqueue(Tuple.Create(value, errors));     // still on the wire behind the previous one
+                return;
+            }
+            Receive(value, errors);                         // the sender already spent its character time
+            StartLineCharacter();
+        }
+
+        private void StartLineCharacter()
+        {
+            receiving = true;
+            receiver.Value = 0;
+            receiver.Limit = (ulong)CharBits * BitTimeNs;
+            receiver.Enabled = true;
+        }
+
+        private void ReceiveNextOnLine()
+        {
+            receiving = false;
+            if(line.Count == 0)
+            {
+                return;
+            }
+            var next = line.Dequeue();
+            Receive(next.Item1, next.Item2);
+            StartLineCharacter();
         }
 
         /// <summary>Error flags for the next received character: "framing", "parity", "break", "noise".</summary>
@@ -121,6 +162,9 @@ namespace Antmicro.Renode.Peripherals.MSPM0
             shifting = false;
             shifter.Enabled = false;
             timeout.Enabled = false;
+            receiver.Enabled = false;
+            receiving = false;
+            line.Clear();
             pendingErrors = 0;
             txAbove = false;
         }
@@ -444,6 +488,8 @@ namespace Antmicro.Renode.Peripherals.MSPM0
         private byte shiftChar;
         private readonly Queue<byte> txFifo = new Queue<byte>();
         private readonly Queue<uint> rxFifo = new Queue<uint>();
-        private readonly LimitTimer shifter, timeout;
+        private readonly LimitTimer shifter, timeout, receiver;
+        private readonly Queue<Tuple<byte, uint>> line = new Queue<Tuple<byte, uint>>();
+        private bool receiving;
     }
 }
