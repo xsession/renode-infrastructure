@@ -28,7 +28,9 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
                 throw new RecoverableException($"Wrong register index: {register}");
             }
-            return GetRegisterValue32(r.Index);
+            // GDB expects each register at its own width (W0-W15 and SFRs are 16-bit)
+            var value = GetRegisterValue32(r.Index);
+            return r.Width == 32 ? (RegisterValue)value : RegisterValue.Create(value, (uint)r.Width);
         }
 
         public override IEnumerable<CPURegister> GetRegisters()
