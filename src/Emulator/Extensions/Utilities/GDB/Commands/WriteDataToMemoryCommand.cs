@@ -56,6 +56,19 @@ namespace Antmicro.Renode.Utilities.GDB.Commands
             int startingIndex = 0;
             foreach(var access in accesses)
             {
+                if(manager.Cpu is IGdbMemoryView view)
+                {
+                    var served = false;
+                    for(var i = 0; i < (int)access.Length; i++)
+                    {
+                        served |= view.TryWriteForGdb(access.Address + (ulong)i, data[startingIndex + i]);
+                    }
+                    if(served)
+                    {
+                        startingIndex += (int)access.Length;
+                        continue;
+                    }
+                }
                 var val = BitHelper.ToUInt64(data, startingIndex, (int)access.Length, reverse: manager.Cpu.Endianness == Endianess.LittleEndian);
                 switch(access.Length)
                 {

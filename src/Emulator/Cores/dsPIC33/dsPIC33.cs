@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Utilities.Binding;
+using Antmicro.Renode.Utilities.GDB;
 
 using Endianess = ELFSharp.ELF.Endianess;
 
@@ -23,7 +24,7 @@ namespace Antmicro.Renode.Peripherals.CPU
     /// with its best pending, enabled source and drives GPIO 0 while one exists.
     /// </summary>
     [GPIO(NumberOfInputs = 1)]
-    public partial class dsPIC33 : TranslationCPU
+    public partial class dsPIC33 : TranslationCPU, IGdbMemoryView
     {
         public dsPIC33(string cpuType, IMachine machine)
             : base(cpuType, machine, Endianess.LittleEndian)
@@ -56,6 +57,54 @@ namespace Antmicro.Renode.Peripherals.CPU
         }
 
         public int CpuPriority => TlibGetCpuPriority();
+
+        /// <summary>
+        /// GDB sees data space as the CPU does: the core registers mapped at 0x0000-0x0053 (and
+        /// INTCON1) live inside the CPU, and with PSV on an address from 0x8000 reads the low 16
+        /// bits of a program word.
+        /// </summary>
+        public bool TryReadForGdb(ulong address, out byte value)
+        {
+            value = 0;
+            if(address > 0xFFFF)
+            {
+                return false;
+            }
+            var word = TlibDebugReadCore16((uint)address & ~1u);
+            if(word >= 0)
+            {
+                value = (byte)((address & 1) != 0 ? word >> 8 : word);
+                return true;
+            }
+            var isa = TlibDebugPsvAddress((uint)address);
+            if(isa < 0)
+            {
+                return false;
+            }
+            var programAddress = ProgramAddress((ulong)isa) + (address & 1);
+            if(machine.SystemBus.WhatIsAt(programAddress, context: this) == null)
+            {
+                return false;
+            }
+            value = machine.SystemBus.ReadByte(programAddress, context: this);
+            return true;
+        }
+
+        public bool TryWriteForGdb(ulong address, byte value)
+        {
+            if(address > 0xFFFF)
+            {
+                return false;
+            }
+            var even = (uint)address & ~1u;
+            var word = TlibDebugReadCore16(even);
+            if(word < 0)
+            {
+                return false;
+            }
+            var updated = (address & 1) != 0 ? (word & 0x00FF) | (value << 8) : (word & 0xFF00) | value;
+            return TlibDebugWriteCore16(even, (uint)updated) != 0;
+        }
 
         /// <summary>Request hardware trap n (1 oscillator fail, 2 address error, 3 stack error, 4 math error).</summary>
         public void RaiseTrap(int n)
@@ -177,6 +226,15 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         [Import]
         private readonly Action<int> TlibRaiseTrap;
+
+        [Import]
+        private readonly Func<uint, int> TlibDebugReadCore16;
+
+        [Import]
+        private readonly Func<uint, uint, int> TlibDebugWriteCore16;
+
+        [Import]
+        private readonly Func<uint, int> TlibDebugPsvAddress;
 #pragma warning restore 649
 
         private readonly Dictionary<ulong, string> ExceptionDescriptionsMap =

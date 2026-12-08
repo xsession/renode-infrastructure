@@ -33,6 +33,10 @@ namespace Antmicro.Renode.Utilities.GDB.Commands
 
             foreach(var access in accesses)
             {
+                if(TryReadView(access.Address, access.Length, content))
+                {
+                    continue;
+                }
                 if(manager.Machine.SystemBus.WhatIsAt(access.Address, context: manager.Cpu) == null)
                 {
                     return PacketData.ErrorReply(Error.BadAddress);
@@ -77,6 +81,39 @@ namespace Antmicro.Renode.Utilities.GDB.Commands
             }
 
             return new PacketData(content.ToString());
+        }
+
+        // Bytes the CPU serves itself (IGdbMemoryView) come from the CPU, the others from the bus;
+        // false when the CPU serves none of them.
+        private bool TryReadView(ulong address, ulong length, StringBuilder content)
+        {
+            if(!(manager.Cpu is IGdbMemoryView view))
+            {
+                return false;
+            }
+            var data = new byte[length];
+            var any = false;
+            for(var i = 0UL; i < length; i++)
+            {
+                if(view.TryReadForGdb(address + i, out data[i]))
+                {
+                    any = true;
+                }
+            }
+            if(!any)
+            {
+                return false;
+            }
+            for(var i = 0UL; i < length; i++)
+            {
+                if(!view.TryReadForGdb(address + i, out data[i]))
+                {
+                    data[i] = manager.Machine.SystemBus.WhatIsAt(address + i, context: manager.Cpu) == null
+                        ? (byte)0 : manager.Machine.SystemBus.ReadByte(address + i, context: manager.Cpu);
+                }
+                content.AppendFormat("{0:x2}", data[i]);
+            }
+            return true;
         }
 
         private byte[] BytesFromValue(ulong val, ulong length)
