@@ -27,7 +27,8 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// CSM dummy reads are not present; <see cref="LoadImage"/> loads a ROM dump instead.
     ///
     /// kind "tiotp" (0x3D7C00, 1K words; the memory should be erased, ResetByte 0xFF): Device_cal
-    /// at 0x3D7C80 only returns (LRETR) - the trims it would write are not used by the models.
+    /// at 0x3D7C80 only returns (LRETR) - the trims it would write are not used by the models;
+    /// getTempSlope (0x3D7E82) and getTempOffset (0x3D7E85) return typical factory values.
     /// The image is written again at every reset (unless a dump was loaded).
     /// </summary>
     public class C2000_BootROM : IPeripheral
@@ -78,6 +79,9 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             }
         }
 
+        private const ushort TempSlope = 5196;
+        private const ushort TempOffset = 1750;
+
         private void Generate()
         {
             if(loaded)
@@ -88,6 +92,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             if(kind == "tiotp")
             {
                 Put(0x80, 0x0006);                              // Device_cal: LRETR
+                // getTempSlope (0x3D7E82) and getTempOffset (0x3D7E85): MOV ACC,#k; LRETR.
+                // Typical F2806x factory values (Q15 degC per ADC code, ADC code at 0 degC).
+                Put(0x282, 0xFF20); Put(0x283, TempSlope); Put(0x284, 0x0006);
+                Put(0x285, 0xFF20); Put(0x286, TempOffset); Put(0x287, 0x0006);
                 return;
             }
             if(kind != "bootrom")

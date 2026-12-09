@@ -44,7 +44,41 @@ namespace Antmicro.Renode.Peripherals.CPU
         public override string LLVMModel => "c2000";
         public override string GetLLVMTriple(uint flags) => AllLLVMTriples[0];
         public override Endianess DisassemblyHexFormatting => Endianess.LittleEndian;
-        public override List<GDBFeatureDescriptor> GDBFeatures => new List<GDBFeatureDescriptor>();
+        /// <summary>
+        /// GDB register description (feature org.gnu.gdb.c28x.core), in register-index order. PC is the
+        /// bus address (2 x the word PC), every other register is the architectural value; the c28x-elf
+        /// GDB uses the same layout for OpenOCD through its proxy.
+        /// </summary>
+        public override List<GDBFeatureDescriptor> GDBFeatures
+        {
+            get
+            {
+                var core = new GDBFeatureDescriptor("org.gnu.gdb.c28x.core");
+                for(var i = 0u; i < 8; i++)
+                {
+                    core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.XAR0 + i, 32, $"xar{i}", "uint32", "general"));
+                }
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.ACC, 32, "acc", "uint32", "general"));
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.P, 32, "p", "uint32", "general"));
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.XT, 32, "xt", "uint32", "general"));
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.SP, 16, "sp", "uint16", "general"));
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.DP, 16, "dp", "uint16", "general"));
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.ST0, 16, "st0", "uint16", "general"));
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.ST1, 16, "st1", "uint16", "general"));
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.IER, 16, "ier", "uint16", "general"));
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.IFR, 16, "ifr", "uint16", "general"));
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.DBGIER, 16, "dbgier", "uint16", "general"));
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.PC, 32, "pc", "code_ptr", "general"));
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.RPC, 32, "rpc", "uint32", "general"));
+                for(var i = 0u; i < 8; i++)
+                {
+                    core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.R0H + i, 32, $"r{i}h", "ieee_single", "float"));
+                }
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.STF, 32, "stf", "uint32", "float"));
+                core.Registers.Add(new GDBRegisterDescriptor((uint)C2000Registers.RB, 32, "rb", "uint32", "float"));
+                return new List<GDBFeatureDescriptor> { core };
+            }
+        }
 
         /// <summary>Bus address of word address <paramref name="word"/>.</summary>
         public static ulong BusAddress(ulong word) => word << 1;

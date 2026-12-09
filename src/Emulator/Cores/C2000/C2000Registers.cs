@@ -28,7 +28,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
                 throw new RecoverableException($"Wrong register index: {register}");
             }
-            return GetRegisterValue32(r.Index);
+            return RegisterValue.Create(GetRegisterValue32(r.Index), (uint)r.Width);
         }
 
         public override IEnumerable<CPURegister> GetRegisters()
@@ -72,25 +72,25 @@ namespace Antmicro.Renode.Peripherals.CPU
             { C2000Registers.ACC,    new CPURegister( 8, 32, isGeneral: true, isReadonly: false, aliases: new[] { "ACC" }) },
             { C2000Registers.P,      new CPURegister( 9, 32, isGeneral: true, isReadonly: false, aliases: new[] { "P" }) },
             { C2000Registers.XT,     new CPURegister(10, 32, isGeneral: true, isReadonly: false, aliases: new[] { "XT" }) },
-            { C2000Registers.SP,     new CPURegister(11, 16, isGeneral: false, isReadonly: false, aliases: new[] { "SP" }) },
-            { C2000Registers.DP,     new CPURegister(12, 16, isGeneral: false, isReadonly: false, aliases: new[] { "DP" }) },
-            { C2000Registers.ST0,    new CPURegister(13, 16, isGeneral: false, isReadonly: false, aliases: new[] { "ST0" }) },
-            { C2000Registers.ST1,    new CPURegister(14, 16, isGeneral: false, isReadonly: false, aliases: new[] { "ST1" }) },
-            { C2000Registers.IER,    new CPURegister(15, 16, isGeneral: false, isReadonly: false, aliases: new[] { "IER" }) },
-            { C2000Registers.IFR,    new CPURegister(16, 16, isGeneral: false, isReadonly: false, aliases: new[] { "IFR" }) },
-            { C2000Registers.DBGIER, new CPURegister(17, 16, isGeneral: false, isReadonly: false, aliases: new[] { "DBGIER" }) },
-            { C2000Registers.PC,     new CPURegister(18, 32, isGeneral: false, isReadonly: false, aliases: new[] { "PC" }) },
-            { C2000Registers.RPC,    new CPURegister(19, 32, isGeneral: false, isReadonly: false, aliases: new[] { "RPC" }) },
-            { C2000Registers.R0H,    new CPURegister(20, 32, isGeneral: false, isReadonly: false, aliases: new[] { "R0H" }) },
-            { C2000Registers.R1H,    new CPURegister(21, 32, isGeneral: false, isReadonly: false, aliases: new[] { "R1H" }) },
-            { C2000Registers.R2H,    new CPURegister(22, 32, isGeneral: false, isReadonly: false, aliases: new[] { "R2H" }) },
-            { C2000Registers.R3H,    new CPURegister(23, 32, isGeneral: false, isReadonly: false, aliases: new[] { "R3H" }) },
-            { C2000Registers.R4H,    new CPURegister(24, 32, isGeneral: false, isReadonly: false, aliases: new[] { "R4H" }) },
-            { C2000Registers.R5H,    new CPURegister(25, 32, isGeneral: false, isReadonly: false, aliases: new[] { "R5H" }) },
-            { C2000Registers.R6H,    new CPURegister(26, 32, isGeneral: false, isReadonly: false, aliases: new[] { "R6H" }) },
-            { C2000Registers.R7H,    new CPURegister(27, 32, isGeneral: false, isReadonly: false, aliases: new[] { "R7H" }) },
-            { C2000Registers.STF,    new CPURegister(28, 32, isGeneral: false, isReadonly: false, aliases: new[] { "STF" }) },
-            { C2000Registers.RB,     new CPURegister(29, 32, isGeneral: false, isReadonly: false, aliases: new[] { "RB" }) },
+            { C2000Registers.SP,     new CPURegister(11, 16, isGeneral: true, isReadonly: false, aliases: new[] { "SP" }) },
+            { C2000Registers.DP,     new CPURegister(12, 16, isGeneral: true, isReadonly: false, aliases: new[] { "DP" }) },
+            { C2000Registers.ST0,    new CPURegister(13, 16, isGeneral: true, isReadonly: false, aliases: new[] { "ST0" }) },
+            { C2000Registers.ST1,    new CPURegister(14, 16, isGeneral: true, isReadonly: false, aliases: new[] { "ST1" }) },
+            { C2000Registers.IER,    new CPURegister(15, 16, isGeneral: true, isReadonly: false, aliases: new[] { "IER" }) },
+            { C2000Registers.IFR,    new CPURegister(16, 16, isGeneral: true, isReadonly: false, aliases: new[] { "IFR" }) },
+            { C2000Registers.DBGIER, new CPURegister(17, 16, isGeneral: true, isReadonly: false, aliases: new[] { "DBGIER" }) },
+            { C2000Registers.PC,     new CPURegister(18, 32, isGeneral: true, isReadonly: false, aliases: new[] { "PC" }) },
+            { C2000Registers.RPC,    new CPURegister(19, 32, isGeneral: true, isReadonly: false, aliases: new[] { "RPC" }) },
+            { C2000Registers.R0H,    new CPURegister(20, 32, isGeneral: true, isReadonly: false, aliases: new[] { "R0H" }) },
+            { C2000Registers.R1H,    new CPURegister(21, 32, isGeneral: true, isReadonly: false, aliases: new[] { "R1H" }) },
+            { C2000Registers.R2H,    new CPURegister(22, 32, isGeneral: true, isReadonly: false, aliases: new[] { "R2H" }) },
+            { C2000Registers.R3H,    new CPURegister(23, 32, isGeneral: true, isReadonly: false, aliases: new[] { "R3H" }) },
+            { C2000Registers.R4H,    new CPURegister(24, 32, isGeneral: true, isReadonly: false, aliases: new[] { "R4H" }) },
+            { C2000Registers.R5H,    new CPURegister(25, 32, isGeneral: true, isReadonly: false, aliases: new[] { "R5H" }) },
+            { C2000Registers.R6H,    new CPURegister(26, 32, isGeneral: true, isReadonly: false, aliases: new[] { "R6H" }) },
+            { C2000Registers.R7H,    new CPURegister(27, 32, isGeneral: true, isReadonly: false, aliases: new[] { "R7H" }) },
+            { C2000Registers.STF,    new CPURegister(28, 32, isGeneral: true, isReadonly: false, aliases: new[] { "STF" }) },
+            { C2000Registers.RB,     new CPURegister(29, 32, isGeneral: true, isReadonly: false, aliases: new[] { "RB" }) },
             { C2000Registers.VR0,    new CPURegister(30, 32, isGeneral: false, isReadonly: false, aliases: new[] { "VR0" }) },
             { C2000Registers.VR1,    new CPURegister(31, 32, isGeneral: false, isReadonly: false, aliases: new[] { "VR1" }) },
             { C2000Registers.VR2,    new CPURegister(32, 32, isGeneral: false, isReadonly: false, aliases: new[] { "VR2" }) },
