@@ -1076,7 +1076,18 @@ namespace Antmicro.Renode.Peripherals.CPU
                 if(cpuThread == null)
                 {
                     this.Trace();
-                    cpuThread = new Thread(CpuThreadBody)
+                    cpuThread = new Thread(() =>
+                    {
+                        ExecutionContextTracker.Enter();
+                        try
+                        {
+                            CpuThreadBody();
+                        }
+                        finally
+                        {
+                            ExecutionContextTracker.Exit();
+                        }
+                    })
                     {
                         IsBackground = true,
                         Name = this.GetCPUThreadName(machine)

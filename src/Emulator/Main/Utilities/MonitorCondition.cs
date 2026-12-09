@@ -167,22 +167,53 @@ namespace Antmicro.Renode.Utilities
 
         private class Waiter
         {
-            public Waiter()
-            {
-                semaphore = new(0, 1);
-            }
-
             public void Wait()
             {
-                semaphore.Wait();
+                // Spinning before blocking pays off only while there are idle host cores. With more waiting
+                // threads than cores (large multi-node emulations: one CPU thread per machine, all waiting
+                // for a time grant) spinning threads steal the cores from the ones doing work, so only
+                // a limited number of threads may spin at a time; the rest block immediately.
+                if(Volatile.Read(ref signaled) == 0)
+                {
+                    if(Interlocked.Increment(ref spinners) <= MaxSpinners)
+                    {
+                        var spinner = new SpinWait();
+                        while(spinner.Count < SpinIterations && Volatile.Read(ref signaled) == 0)
+                        {
+                            spinner.SpinOnce(sleep1Threshold: -1);
+                        }
+                    }
+                    Interlocked.Decrement(ref spinners);
+                }
+
+                lock(sync)
+                {
+                    while(signaled == 0)
+                    {
+                        Monitor.Wait(sync);
+                    }
+                    signaled = 0;
+                }
             }
 
             public void Signal()
             {
-                semaphore.Release();
+                lock(sync)
+                {
+                    signaled = 1;
+                    Monitor.Pulse(sync);
+                }
             }
 
-            private readonly SemaphoreSlim semaphore;
+            private int signaled;
+
+            private readonly object sync = new object();
+
+            private static int spinners;
+
+            private static readonly int MaxSpinners = Math.Max(1, Environment.ProcessorCount / 4);
+
+            private const int SpinIterations = 140;
         }
     }
 }

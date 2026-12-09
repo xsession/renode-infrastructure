@@ -2800,6 +2800,7 @@ namespace Antmicro.Renode.Peripherals.Bus
                     return emptyDisposable;
                 }
                 localContextStack.Value.Push((cpu, initiatorState));
+                ExecutionContextTracker.Enter();
                 return localContextStack.Value;
             }
 
@@ -2823,6 +2824,7 @@ namespace Antmicro.Renode.Peripherals.Bus
                 public void Dispose()
                 {
                     _ = Pop();
+                    ExecutionContextTracker.Exit();
                 }
             }
         }
