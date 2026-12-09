@@ -291,11 +291,29 @@ namespace Antmicro.Renode.Core
 
         public bool TryGetExecutionContext(out IMachine machine, out ICPU cpu)
         {
+            // Asking every machine is linear in their number, and this is called on each timer update:
+            // with many machines it dominated the sync phase. Threads that are not a CPU loop and hold
+            // no bus context cannot have an execution context; a CPU thread stays on its machine.
+            if(!ExecutionContextTracker.MayHaveContext)
+            {
+                machine = null;
+                cpu = null;
+                return false;
+            }
+            var last = lastContextMachine;
+            if(last != null && lastContextEmulation == this && last.SystemBus.TryGetCurrentCPU(out cpu))
+            {
+                machine = last;
+                return true;
+            }
+
             foreach(var m in Machines)
             {
                 if(m.SystemBus.TryGetCurrentCPU(out cpu))
                 {
                     machine = m;
+                    lastContextMachine = m;
+                    lastContextEmulation = this;
                     return true;
                 }
             }
@@ -304,6 +322,12 @@ namespace Antmicro.Renode.Core
             cpu = null;
             return false;
         }
+
+        [ThreadStatic]
+        private static IMachine lastContextMachine;
+
+        [ThreadStatic]
+        private static Emulation lastContextEmulation;
 
         public void SetNameForMachine(string name, IMachine machine)
         {
