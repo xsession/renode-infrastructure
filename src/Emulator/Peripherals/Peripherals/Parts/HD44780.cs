@@ -167,6 +167,9 @@ namespace Antmicro.Renode.Peripherals.Parts
         // where the address counter points in the ddram array (line 2 starts at 0x40 on the chip, at 40 here)
         private int StoredAddress => DdramIndex(address);
 
+        /// <summary>Column <paramref name="x"/> (0 to 4) of a character of the A00 ROM, bit 0 the top dot.</summary>
+        public static int GlyphColumn(int code, int x) => code >= 0x20 && code < 0x80 && x >= 0 && x < 5 ? Font[(code - 0x20) * 5 + x] : 0;
+
         // character generator ROM A00, codes 0x20 to 0x7F: five columns per character, bit 0 at the top
         private static readonly byte[] Font =
         {

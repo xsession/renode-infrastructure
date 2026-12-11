@@ -24,13 +24,28 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// scrolling 26-2F/A3 (state only). GDDRAM is 8 pages of 128 bytes (bit 0 = top row of the page).
     /// <see cref="Pixel"/>, <see cref="LitPixels"/>, <see cref="Render"/> (text art with the panel's remapping)
     /// show what is on the panel.
+    /// The rows are scanned as the chip does (<see cref="OledScan"/>): multiplex ratio A8, display offset D3, COM
+    /// pin configuration DA (sequential or alternative, left/right remap), COM scan direction C0/C8 and start line
+    /// all act on the glass. The glass is wired for the configuration its module's drivers send:
+    /// <paramref name="comPins"/> is that DA value (default 0x12, alternative, for 64 rows; 0x02, sequential, for
+    /// 32 rows, as on the 0.91 inch 128x32 modules), with A1 and C8 when <see cref="GlassRotated"/> (the default).
+    /// A 128x32 glass therefore needs multiplex 0x1F and DA 0x02 to show its 32 rows in order, as the real one.
+    /// <paramref name="ramColumns"/> and <paramref name="columnOffset"/> describe controllers with a wider RAM
+    /// (132 columns on the SH1106, glass from column 2); <paramref name="pageAddressingOnly"/> drops the
+    /// horizontal and vertical addressing commands (20-22) and the scrolling commands, which the SH1106 has not.
     /// </summary>
     public class SSD1306 : II2CPeripheral, ISPIPeripheral, IGPIOReceiver, Video.IDisplayFrameSource
     {
-        public SSD1306(IMachine machine, int width = 128, int height = 64)
+        public SSD1306(IMachine machine, int width = 128, int height = 64, int comPins = -1, int ramColumns = 128,
+            int columnOffset = 0, bool pageAddressingOnly = false)
         {
             Width = width;
             Height = height;
+            this.ramColumns = ramColumns;
+            this.columnOffset = columnOffset;
+            this.pageAddressingOnly = pageAddressingOnly;
+            bondConfig = comPins >= 0 ? comPins : (height > 32 ? 0x12 : 0x02);
+            gddram = new byte[8 * ramColumns];
             Reset();
         }
 
@@ -55,6 +70,9 @@ namespace Antmicro.Renode.Peripherals.Parts
             column = 0;
             page = 0;
             startLine = 0;
+            mux = 63;
+            displayOffset = 0;
+            comConfig = 0x12;
             segRemap = false;
             comReverse = false;
             entireOn = false;
@@ -144,12 +162,17 @@ namespace Antmicro.Renode.Peripherals.Parts
             {
                 return false;
             }
-            // The usual 128x64 modules mount the glass turned 180 degrees: drivers send A1/C8 to see RAM column 0
+            // The usual modules mount the glass turned 180 degrees: drivers send A1/C8 to see RAM column 0
             // and page 0 at the top left. GlassRotated (the default) shows the picture that way up.
-            var col = segRemap != GlassRotated ? 127 - x : x;
-            var row = comReverse != GlassRotated ? (Height - 1 - y) : y;
-            row = (row + startLine) % 64;
-            var on = (gddram[(row / 8) * 128 + col] >> (row % 8) & 1) != 0;
+            var segment = GlassRotated ? ramColumns - 1 - (columnOffset + x) : columnOffset + x;
+            var col = segRemap ? ramColumns - 1 - segment : segment;
+            var row = OledScan.RamRow(y, Height, 64, (bondConfig & 0x10) != 0, GlassRotated, (bondConfig & 0x20) != 0,
+                mux + 1, (comConfig & 0x10) != 0, comReverse, (comConfig & 0x20) != 0, displayOffset, startLine, 64);
+            if(row < 0 || col < 0 || col >= ramColumns)
+            {
+                return false;                       // a COM line the controller does not scan stays dark
+            }
+            var on = (gddram[(row / 8) * ramColumns + col] >> (row % 8) & 1) != 0;
             if(entireOn)
             {
                 on = true;
@@ -201,7 +224,7 @@ namespace Antmicro.Renode.Peripherals.Parts
         /// <summary>GDDRAM bytes of a page as hex.</summary>
         public string PageHex(int p)
         {
-            return BitConverter.ToString(gddram, (p & 7) * 128, 128).Replace("-", "");
+            return BitConverter.ToString(gddram, (p & 7) * ramColumns, ramColumns).Replace("-", "");
         }
 
         private void Byte(bool isData, byte b)
@@ -218,8 +241,8 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         private void Data(byte b)
         {
-            gddram[(page & 7) * 128 + (column & 127)] = b;
-            switch(mode)
+            gddram[(page & 7) * ramColumns + (column % ramColumns)] = b;
+            switch(pageAddressingOnly ? 2 : mode)
             {
             case 0:     // horizontal
                 if(++column > colEnd)
@@ -244,7 +267,7 @@ namespace Antmicro.Renode.Peripherals.Parts
                 }
                 break;
             default:    // page
-                if(++column > 127)
+                if(++column > ramColumns - 1)
                 {
                     column = 0;
                 }
@@ -252,8 +275,19 @@ namespace Antmicro.Renode.Peripherals.Parts
             }
         }
 
-        private static int Parameters(byte c)
+        private int Parameters(byte c)
         {
+            if(pageAddressingOnly)
+            {
+                // SH1106: DC-DC control AD takes one byte; 20-2F are not commands there (single bytes, no effect)
+                switch(c)
+                {
+                case 0x81: case 0xA8: case 0xAD: case 0xD3: case 0xD5: case 0xD9: case 0xDA: case 0xDB:
+                    return 1;
+                default:
+                    return 0;
+                }
+            }
             switch(c)
             {
             case 0x20: case 0x81: case 0x8D: case 0xA8: case 0xD3: case 0xD5: case 0xD9: case 0xDA: case 0xDB:
@@ -309,6 +343,10 @@ namespace Antmicro.Renode.Peripherals.Parts
             {
                 page = b & 7;
             }
+            else if(pageAddressingOnly && b >= 0x20 && b <= 0x3F)
+            {
+                // SH1106: pump voltage 30-33; the SSD1306 addressing and scrolling commands do nothing here
+            }
             else
             {
                 switch(b)
@@ -327,12 +365,18 @@ namespace Antmicro.Renode.Peripherals.Parts
                 case 0xAF: DisplayOn = true; break;
                 case 0xC0: comReverse = false; break;
                 case 0xC8: comReverse = true; break;
+                case 0xA8: mux = Math.Max(15, c[1] & 0x3F); break;
+                case 0xD3: displayOffset = c[1] & 0x3F; break;
+                case 0xDA: comConfig = c[1]; break;
                 default: break;     // timing, charge pump, scrolling: no visible effect here
                 }
             }
         }
 
-        private readonly byte[] gddram = new byte[1024];
+        private readonly byte[] gddram;
+        private readonly int ramColumns, columnOffset, bondConfig;
+        private readonly bool pageAddressingOnly;
+        private int mux, displayOffset, comConfig;
         private readonly System.Collections.Generic.List<byte> pending = new System.Collections.Generic.List<byte>();
         private int mode, colStart, colEnd, pageStart, pageEnd, column, page, startLine;
         private bool segRemap, comReverse, entireOn, dc;
