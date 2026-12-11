@@ -9,6 +9,7 @@ using System.Text;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Peripherals.SPI;
+using Antmicro.Renode.Peripherals.Video;
 
 namespace Antmicro.Renode.Peripherals.Parts
 {
@@ -21,7 +22,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// F display test. <see cref="Matrix"/> renders device n as 8 rows of '#'/'.', <see cref="Digits"/> as
     /// 7-segment text.
     /// </summary>
-    public class MAX7219 : IGPIOReceiver, ISPIPeripheral
+    public class MAX7219 : IGPIOReceiver, ISPIPeripheral, IDisplayFrameSource
     {
         public MAX7219(IMachine machine, int devices = 1)
         {
@@ -31,6 +32,41 @@ namespace Antmicro.Renode.Peripherals.Parts
         }
 
         public int Devices => devices;
+
+        public int FrameWidth => 8 * devices;
+
+        public int FrameHeight => 8;
+
+        public bool FrameIsGrey => true;
+
+        /// <summary>
+        /// The chain as one row of 8 x 8 matrices, for <see cref="Video.DisplayFrame"/>: device 0 (nearest DIN) is the
+        /// rightmost module, as on the chained FC-16 boards; digit registers 1 to 8 are the rows from the top, bit 7
+        /// the left dot. A lit dot's level follows the intensity register (duty 1/32 to 31/32); shutdown, the scan
+        /// limit and display test apply.
+        /// </summary>
+        public byte[] RenderFrame()
+        {
+            var frame = new byte[FrameWidth * 8];
+            for(var d = 0; d < devices; d++)
+            {
+                var test = (regs[d, 0xF] & 1) != 0;
+                var level = (byte)(test ? 255 : 100 + (155 * (2 * Intensity(d) + 1)) / 31);
+                var left = (devices - 1 - d) * 8;
+                for(var r = 1; r <= 8; r++)
+                {
+                    var v = Visible(d, r);
+                    for(var b = 7; b >= 0; b--)
+                    {
+                        if(((v >> b) & 1) != 0)
+                        {
+                            frame[(r - 1) * FrameWidth + left + 7 - b] = level;
+                        }
+                    }
+                }
+            }
+            return frame;
+        }
 
         public void Reset()
         {
