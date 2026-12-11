@@ -51,6 +51,7 @@ namespace Antmicro.Renode.Peripherals.I2C
         public override void Reset()
         {
             txFifo.Clear();
+            addressNotAcknowledged = false;
             transmission.Clear();
             rxFifo.Clear();
             var previousSlaveAddress = SlaveAddress;
@@ -412,13 +413,13 @@ namespace Antmicro.Renode.Peripherals.I2C
                 .WithFlag(2, out rxFullMask, name: "M_RX_FULL")
                 .WithFlag(3, out txOverflowMask, name: "M_TX_OVER")
                 .WithFlag(4, out txEmptyMask, name: "M_TX_EMPTY")
-                .WithTaggedFlag("M_RD_REQ", 5)
+                .WithFlag(5, name: "M_RD_REQ") // target-mode sources, never raised here
                 .WithFlag(6, out txAbortMask, name: "M_TX_ABRT")
-                .WithTaggedFlag("M_RX_DONE", 7)
+                .WithFlag(7, name: "M_RX_DONE") // target-mode sources, never raised here
                 .WithFlag(8, out activityDetectedMask, name: "M_ACTIVITY")
                 .WithFlag(9, out stopDetectedMask, name: "M_STOP_DET")
                 .WithTaggedFlag("M_START_DET", 10)
-                .WithTaggedFlag("M_GEN_CALL", 11)
+                .WithFlag(11, name: "M_GEN_CALL") // target-mode sources, never raised here
                 .WithTaggedFlag("M_RESTART_DET", 12)
                 .WithTaggedFlag("M_MASTER_ON_HOLD", 13)
                 .WithFlag(14, name: "M_SCL_STUCK_AT_LOW")
@@ -487,6 +488,7 @@ namespace Antmicro.Renode.Peripherals.I2C
                         rxUnderflow.Value = false;
                         txOverflow.Value = false;
                         txAbort.Value = false;
+                        addressNotAcknowledged = false;
                         activityDetected.Value = false;
                         stopDetected.Value = false;
                         UpdateInterrupts();
@@ -531,6 +533,7 @@ namespace Antmicro.Renode.Peripherals.I2C
                 .WithReadCallback((_, __) =>
                     {
                         txAbort.Value = false;
+                        addressNotAcknowledged = false;
                         UpdateInterrupts();
                     }
                 )
@@ -575,7 +578,7 @@ namespace Antmicro.Renode.Peripherals.I2C
             ;
 
             Registers.Enable.Define(this)
-                .WithFlag(0, out controllerEnabled, name: "I2C_EN")
+                .WithFlag(0, out controllerEnabled, name: "I2C_EN", changeCallback: (_, __) => UpdateInterrupts())
                 .WithFlag(1, name: "I2C_ABORT",
                     valueProviderCallback: _ => false,
                     writeCallback: (_, value) => { if(value && controllerEnabled.Value) AbortTransmission(); }
@@ -660,7 +663,7 @@ namespace Antmicro.Renode.Peripherals.I2C
             ;
 
             Registers.TransmitAbortSource.Define(this)
-                .WithTaggedFlag("ABRT_7B_ADDR_NOACK", 0)
+                .WithFlag(0, FieldMode.Read, name: "ABRT_7B_ADDR_NOACK", valueProviderCallback: _ => addressNotAcknowledged)
                 .WithTaggedFlag("ABRT_10ADDR1_NOACK", 1)
                 .WithTaggedFlag("ABRT_10ADDR2_NOACK", 2)
                 .WithTaggedFlag("ABRT_TXDATA_NOACK", 3)
@@ -776,8 +779,8 @@ namespace Antmicro.Renode.Peripherals.I2C
                     .WithFlag(5, name: "INTR_IO", valueProviderCallback: _ => AreINTsCombined)
                     .WithFlag(6, name: "HAS_DMA", valueProviderCallback: _ => dma != null)
                     .WithFlag(7, name: "ADD_ENCODED_PARAMS", valueProviderCallback: _ => addEncodedParameters)
-                    .WithValueField(8, 8, name: "RX_BUFFER_DEPTH", valueProviderCallback: _ => (ulong)rxFifoSize)
-                    .WithValueField(16, 8, name: "TX_BUFFER_DEPTH", valueProviderCallback: _ => (ulong)txFifoSize)
+                    .WithValueField(8, 8, name: "RX_BUFFER_DEPTH", valueProviderCallback: _ => (ulong)rxFifoSize - 1)
+                    .WithValueField(16, 8, name: "TX_BUFFER_DEPTH", valueProviderCallback: _ => (ulong)txFifoSize - 1)
                     .WithReservedBits(24, 8)
                 ;
             }
@@ -804,6 +807,8 @@ namespace Antmicro.Renode.Peripherals.I2C
             irq |= txAbort.Value && txAbortMask.Value;
             irq |= activityDetected.Value && activityDetectedMask.Value;
             irq |= stopDetected.Value && stopDetectedMask.Value;
+            // a disabled controller holds its interrupt low (Linux's ISR ignores a disabled controller)
+            irq &= controllerEnabled.Value;
             this.Log(LogLevel.Debug, "IRQ {0}", irq ? "set" : "unset");
             IRQ.Set(irq);
         }
@@ -835,6 +840,15 @@ namespace Antmicro.Renode.Peripherals.I2C
                 dma.OnGPIO(DmaRxRequest, true);
                 dmaRxInProgress = false;
             }
+        }
+
+        // A target address nobody answers: the controller aborts with ABRT_7B_ADDR_NOACK, flushes its
+        // transmit FIFO and issues a STOP, as the hardware does after the address byte is not acknowledged.
+        private void AbortWithoutAcknowledge()
+        {
+            addressNotAcknowledged = true;
+            stopDetected.Value = true;
+            AbortTransmission();
         }
 
         private void AbortTransmission()
@@ -972,7 +986,9 @@ namespace Antmicro.Renode.Peripherals.I2C
 
             if(!TryGetByAddress(TargetAddress, out var target))
             {
-                this.Log(LogLevel.Warning, "Attempted reading of {1} bytes from an unregistered slave at 0x{0:X}", TargetAddress, bytesToReceive);
+                this.Log(LogLevel.Debug, "Read of {1} bytes from 0x{0:X}: no device there, address not acknowledged", TargetAddress, bytesToReceive);
+                pendingReadTransactions.Clear();
+                AbortWithoutAcknowledge();
                 return;
             }
 
@@ -1024,7 +1040,8 @@ namespace Antmicro.Renode.Peripherals.I2C
 
             if(!TryGetByAddress(TargetAddress, out var target))
             {
-                this.Log(LogLevel.Warning, "Writing to an unregistered slave at 0x{0:X}, data: {1}", TargetAddress, data.ToLazyHexString());
+                this.Log(LogLevel.Debug, "Write to 0x{0:X}: no device there, address not acknowledged, data: {1}", TargetAddress, data.ToLazyHexString());
+                AbortWithoutAcknowledge();
                 return;
             }
 
@@ -1073,7 +1090,8 @@ namespace Antmicro.Renode.Peripherals.I2C
 
         private int TargetAddress => TrimAddress(targetAddress.Value, use10BitTargetAddressing.Value);
 
-        private bool RxFull => (int)rxFifoThreshold.Value <= rxFifo.Count;
+        // RX_FULL is set when the FIFO holds more than RX_TL entries (RX_TL = 0: one entry)
+        private bool RxFull => rxFifo.Count > (int)rxFifoThreshold.Value;
 
         private bool TxEmpty => txFifo.Count <= (int)txFifoThreshold.Value;
 
@@ -1103,6 +1121,7 @@ namespace Antmicro.Renode.Peripherals.I2C
         private IFlagRegisterField rxFullMask;
         private IFlagRegisterField txOverflowMask;
         private IFlagRegisterField txEmptyMask;
+        private bool addressNotAcknowledged;
         private IFlagRegisterField txAbortMask;
         private IFlagRegisterField activityDetectedMask;
         private IFlagRegisterField stopDetectedMask;

@@ -424,7 +424,12 @@ namespace Antmicro.Renode.Peripherals.Network
                     {
                         if (!TryGetPhy<ushort>((uint)miiPhyAddress.Value, out var phy))
                         {
-                            this.Log(LogLevel.Warning, $"Tried to access non-existent PHY: {miiPhyAddress.Value}");
+                            this.Log(LogLevel.Debug, $"Tried to access non-existent PHY: {miiPhyAddress.Value}");
+                            // nothing drives MDIO: the line floats high, as a read of an absent PHY on hardware
+                            if(!miiWrite.Value)
+                            {
+                                miiData.Value = 0xFFFF;
+                            }
                             miiBusy.Value = false;
                             return;
                         }

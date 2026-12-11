@@ -2027,6 +2027,35 @@ namespace Antmicro.Renode.Peripherals.CPU
             machine.AppendDirtyAddresses(this, tempArray);
         }
 
+        // An inner-shareable TLB or instruction cache invalidation on this core reaches every other core of the same
+        // architecture (kind 0: whole TLB, 1: one page, 2: translated code).
+        // Each one does it on its own thread before its next block (asked to return from the current one).
+        [Export]
+        private void OnBroadcastTlbFlush(int kind, ulong address)
+        {
+            foreach(var other in machine.SystemBus.GetCPUs().OfType<TranslationCPU>())
+            {
+                if(other == this || other.Architecture != Architecture)
+                {
+                    continue;
+                }
+                if(kind == 2)
+                {
+                    // instruction cache invalidation: drop the translated code
+                    other.InvokeInCpuThreadSafely(() => other.TlibInvalidateTranslationCache());
+                }
+                else if(kind == 1)
+                {
+                    other.InvokeInCpuThreadSafely(() => other.TlibFlushPage(address));
+                }
+                else
+                {
+                    other.InvokeInCpuThreadSafely(() => other.TlibFlushTlb(false));
+                }
+                other.TlibSetReturnRequest();
+            }
+        }
+
         [Export]
         private IntPtr GetDirty(IntPtr size)
         {

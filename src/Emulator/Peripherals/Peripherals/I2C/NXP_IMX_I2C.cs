@@ -15,10 +15,12 @@ using Antmicro.Renode.Peripherals.Bus;
 namespace Antmicro.Renode.Peripherals.I2C
 {
     [AllowedTranslations(AllowedTranslation.DoubleWordToByte | AllowedTranslation.WordToByte)]
-    public sealed class NXP_IMX_I2C : SimpleContainer<II2CPeripheral>, IProvidesRegisterCollection<ByteRegisterCollection>, IBytePeripheral, IKnownSize
+    public sealed class NXP_IMX_I2C : SimpleContainer<II2CPeripheral>, IProvidesRegisterCollection<ByteRegisterCollection>, IBytePeripheral, IWordPeripheral, IDoubleWordPeripheral, IKnownSize
     {
-        public NXP_IMX_I2C(IMachine machine) : base(machine)
+        public NXP_IMX_I2C(IMachine machine, long size = 0x10000, bool registerInTopByte = false) : base(machine)
         {
+            Size = size;
+            this.registerInTopByte = registerInTopByte;
             IRQ = new GPIO();
             writeBuffer = new List<byte>();
             readBuffer = new Queue<byte>();
@@ -38,6 +40,31 @@ namespace Antmicro.Renode.Peripherals.I2C
             RegistersCollection.Write(offset, value);
         }
 
+        // Wider accesses carry the 8-bit register in their low byte (i.MX, 16-bit registers) or,
+        // with registerInTopByte, in their most significant byte (MPC5200/MPC83xx, 32-bit
+        // big-endian registers as U-Boot accesses them).
+        public ushort ReadWord(long offset)
+        {
+            var value = (ushort)RegistersCollection.Read(offset);
+            return registerInTopByte ? (ushort)(value << 8) : value;
+        }
+
+        public void WriteWord(long offset, ushort value)
+        {
+            RegistersCollection.Write(offset, (byte)(registerInTopByte ? value >> 8 : value));
+        }
+
+        public uint ReadDoubleWord(long offset)
+        {
+            var value = (uint)RegistersCollection.Read(offset);
+            return registerInTopByte ? value << 24 : value;
+        }
+
+        public void WriteDoubleWord(long offset, uint value)
+        {
+            RegistersCollection.Write(offset, (byte)(registerInTopByte ? value >> 24 : value));
+        }
+
         public override void Reset()
         {
             selectedDevice = null;
@@ -52,16 +79,17 @@ namespace Antmicro.Renode.Peripherals.I2C
 
         public GPIO IRQ { get; }
 
-        public long Size => 0x10000;
+        // The same I2C block sits in MPC5200/MPC83xx parts with 0x40-byte spacing
+        public long Size { get; }
 
         private void DefineRegisters()
         {
             Registers.Address.Define(this)
                 .WithReservedBits(0, 1)
-                .WithTag("ADR", 1, 7);
+                .WithValueField(1, 7, name: "ADR");
 
             Registers.FrequencyDivider.Define(this)
-                .WithTag("IC", 0, 6)
+                .WithValueField(0, 6, name: "IC")
                 .WithReservedBits(6, 2);
 
             Registers.Control.Define(this)
@@ -76,7 +104,7 @@ namespace Antmicro.Renode.Peripherals.I2C
                         }
                     })
                 .WithTaggedFlag("TXAK", 3)
-                .WithTaggedFlag("MTX", 4)
+                .WithFlag(4, name: "MTX")
                 .WithFlag(5, out masterMode, name: "MSTA",
                     changeCallback: (_, value) =>
                     {
@@ -217,6 +245,7 @@ namespace Antmicro.Renode.Peripherals.I2C
             IRQ.Set(interruptEnable.Value && interruptFlag.Value);
         }
 
+        private readonly bool registerInTopByte;
         private II2CPeripheral selectedDevice;
         private TransferState state;
 

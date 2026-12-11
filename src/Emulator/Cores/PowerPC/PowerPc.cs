@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.Linq;
 
 using Antmicro.Renode.Core;
+using Antmicro.Renode.Exceptions;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Time;
 using Antmicro.Renode.Utilities.Binding;
@@ -38,14 +39,46 @@ namespace Antmicro.Renode.Peripherals.CPU
         [Export]
         public uint ReadTbl()
         {
-            tb += 0x100;
-            return tb;
+            if(timeBaseFrequency == 0)
+            {
+                tb += 0x100;
+                return tb;
+            }
+            return (uint)ReadTimeBase();
         }
 
         [Export]
         public uint ReadTbu()
         {
-            return 0;
+            return timeBaseFrequency == 0 ? 0 : (uint)(ReadTimeBase() >> 32);
+        }
+
+        // Frequency of the time base and the decrementer in Hz. 0 (the default) keeps the
+        // historical behaviour: a 128 MHz decrementer and a time base that only advances
+        // when it is read. A non-zero value makes TBL/TBU a 64-bit counter in virtual time,
+        // as on G2/e300/e500 cores (for example bus clock / 4 on the MPC5200B).
+        public ulong TimeBaseFrequency
+        {
+            get => timeBaseFrequency;
+            set
+            {
+                if(value == 0)
+                {
+                    throw new RecoverableException("TimeBaseFrequency must be greater than 0");
+                }
+                timeBaseFrequency = value;
+                machine.ClockSource.ExchangeClockEntryWith(DecrementerHandler, entry => entry.With(frequency: value));
+                if(!timeBaseRegistered)
+                {
+                    machine.ClockSource.AddClockEntry(
+                        new ClockEntry(ulong.MaxValue / 4, value, TimeBaseWrapped, this, "timebase", true, Direction.Ascending));
+                    timeBaseRegistered = true;
+                }
+                else
+                {
+                    machine.ClockSource.ExchangeClockEntryWith(TimeBaseWrapped, entry => entry.With(frequency: value));
+                }
+            }
         }
 
         public override void Reset()
@@ -152,7 +185,13 @@ namespace Antmicro.Renode.Peripherals.CPU
         [Export]
         private ulong ReadDecrementer()
         {
-            return checked((uint)machine.ClockSource.GetClockEntry(DecrementerHandler).Value);
+            var value = machine.ClockSource.GetClockEntry(DecrementerHandler).Value;
+            if(timeBaseFrequency != 0)
+            {
+                // Classic decrementer: the entry counts the ticks left until the 0 -> -1 transition
+                return (uint)(value - 1);
+            }
+            return checked((uint)value);
         }
 
         [Export]
@@ -160,6 +199,16 @@ namespace Antmicro.Renode.Peripherals.CPU
         {
             // The API relies on 64-bit values because of PPC64, but the 32-bit PowerPC uses a 32-bit decrementer.
             var value = (uint)val;
+            if(timeBaseFrequency != 0)
+            {
+                // Classic (6xx/G2/e300) decrementer: the exception comes when the count passes from 0 to -1,
+                // value + 1 ticks after the write, also for 0 (Linux's set_dec(1), used to raise irq_work).
+                // The legacy mode below disables the decrementer on 0, which left such cores idle until another interrupt.
+                var ticks = (ulong)value + 1;
+                machine.ClockSource.ExchangeClockEntryWith(DecrementerHandler,
+                    entry => entry.With(period: ticks, value: ticks, enabled: true));
+                return;
+            }
             machine.ClockSource.ExchangeClockEntryWith(DecrementerHandler,
                 entry => entry.With(period: value, value: value, enabled: value != 0));
         }
@@ -186,6 +235,16 @@ namespace Antmicro.Renode.Peripherals.CPU
             InternalSetInterrupt(InterruptType.Decrementer, true);
         }
 
+        private ulong ReadTimeBase()
+        {
+            return timeBaseEpoch + machine.ClockSource.GetClockEntry(TimeBaseWrapped).Value;
+        }
+
+        private void TimeBaseWrapped()
+        {
+            timeBaseEpoch += ulong.MaxValue / 4;
+        }
+
         [Export]
         private uint IsVleEnabled()
         {
@@ -194,6 +253,9 @@ namespace Antmicro.Renode.Peripherals.CPU
         }
 
         private uint tb;
+        private ulong timeBaseFrequency;
+        private ulong timeBaseEpoch;
+        private bool timeBaseRegistered;
 
 #pragma warning disable 649
         // 649:  Field '...' is never assigned to, and will always have its default value null
