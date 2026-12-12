@@ -23,7 +23,7 @@ namespace Antmicro.Renode.Peripherals.AVR
     /// selected while that pin is low, and raising it ends the transmission. A slave registered at -1 is
     /// always selected. With nothing selected the master reads 0xFF. GPIO output 0: transfer complete.
     /// </summary>
-    public class AVR_SPI : SimpleContainer<ISPIPeripheral>, IBytePeripheral, IKnownSize, IAVRInterruptAcknowledge
+    public class AVR_SPI : AVR_SPIHost, IBytePeripheral, IKnownSize, IAVRInterruptAcknowledge
     {
         public AVR_SPI(IMachine machine, long frequency = 16000000, int vector = -1) : base(machine)
         {
@@ -117,15 +117,36 @@ namespace Antmicro.Renode.Peripherals.AVR
         private void OnDone()
         {
             busy = false;
-            Resolve();
             var slave = Selected();
             spdr = slave != null ? slave.Transmit(txByte) : (byte)0xFF;
             spsr |= 0x80;
             Update();
         }
 
-        private ISPIPeripheral Selected()
+        private void Update()
         {
+            IRQ.Set((spsr & 0x80) != 0 && (spcr & 0x80) != 0);
+        }
+
+        private readonly int vector;
+        private readonly AVR_CycleClock clock;
+        private byte spcr, spsr, spdr, txByte;
+        private bool busy, spifRead;
+    }
+
+    /// <summary>
+    /// SPI slaves registered at their chip-select pin: address = 8 * port index + pin (porta = 0, portb = 1, ...);
+    /// a slave is selected while that pin is low, raising it ends the transmission; -1 is always selected.
+    /// </summary>
+    public abstract class AVR_SPIHost : SimpleContainer<ISPIPeripheral>
+    {
+        protected AVR_SPIHost(IMachine machine) : base(machine)
+        {
+        }
+
+        protected ISPIPeripheral Selected()
+        {
+            Resolve();
             foreach(var kv in ChildCollection)
             {
                 if(kv.Key < 0)
@@ -169,15 +190,6 @@ namespace Antmicro.Renode.Peripherals.AVR
             }
         }
 
-        private void Update()
-        {
-            IRQ.Set((spsr & 0x80) != 0 && (spcr & 0x80) != 0);
-        }
-
-        private readonly int vector;
-        private readonly AVR_CycleClock clock;
         private readonly Dictionary<int, (AVR_Port, int)> csPorts = new Dictionary<int, (AVR_Port, int)>();
-        private byte spcr, spsr, spdr, txByte;
-        private bool busy, spifRead;
     }
 }

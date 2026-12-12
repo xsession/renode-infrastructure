@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Linq;
 
 using Antmicro.Renode.Core;
+using Antmicro.Renode.Exceptions;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals.Bus;
 using Antmicro.Renode.Utilities.Binding;
@@ -47,9 +48,18 @@ namespace Antmicro.Renode.Peripherals.CPU
         public AVR(string cpuType, IMachine machine)
             : base(cpuType, machine, Endianess.LittleEndian)
         {
-            // megaAVR 0-series: ATmega4809/4808/3209/3208/1609/1608/809/808
-            IsAVRxt = System.Text.RegularExpressions.Regex.IsMatch(cpuType, "^atmega[0-9]{1,2}0[89]$");
-            sleepControlAddress = IsAVRxt ? 0x800050u : 0x800053u;
+            // the device table in tlib knows the core: AVRxt (megaAVR 0-series, tinyAVR 0/1/2-series), AVRrc
+            // (ATtiny4/5/9/10/20/40/102/104) or classic
+            var variant = TlibGetCoreVariant();
+            if(variant == 0xFF)
+            {
+                throw new ConstructionException($"Unknown AVR device '{cpuType}'");
+            }
+            IsAVRxt = variant == 1;
+            IsAVRrc = variant == 2;
+            // SLPCTRL.CTRLA (AVRxt), SMCR (AVRrc: I/O 0x3A; classic: 0x53); parts that keep SE in MCUCR set
+            // SleepControlAddress and SleepEnableMask in their platform
+            sleepControlAddress = IsAVRxt ? 0x800050u : IsAVRrc ? 0x80003Au : 0x800053u;
             // A watchpoint hit halts the CPU from inside an instruction (a bus hook); ask tlib to leave the
             // translation block after that instruction, so the debugger sees the PC right after the access.
             Halted += _ =>
@@ -74,6 +84,9 @@ namespace Antmicro.Renode.Peripherals.CPU
             new List<GDBFeatureDescriptor>();
 
         public bool IsAVRxt { get; }
+
+        /// <summary>Reduced core (AVRrc): 16 registers, no OCD.</summary>
+        public bool IsAVRrc { get; }
 
         /// <summary>AVRxt: a level-0 interrupt is executing (CPUINT.STATUS.LVL0EX).</summary>
         public bool Level0Executing => level0Executing;
@@ -293,6 +306,9 @@ namespace Antmicro.Renode.Peripherals.CPU
 
         [Import]
         private readonly Action<uint> TlibSetApplicationStart;
+
+        [Import]
+        private readonly Func<uint> TlibGetCoreVariant;
 #pragma warning restore 649
     }
 }

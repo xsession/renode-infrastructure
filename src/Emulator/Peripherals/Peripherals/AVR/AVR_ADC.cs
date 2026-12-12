@@ -3,6 +3,8 @@
 // This file is licensed under the MIT License.
 //
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
@@ -20,24 +22,46 @@ namespace Antmicro.Renode.Peripherals.AVR
     /// internal channels read the temperature sensor (channel 8 on the ATmega328P, <see cref="Temperature"/>),
     /// the 1.1 V bandgap (MUX = 0b1110 / 0b11110) and GND (0b1111 / 0b11111). References: AREF
     /// (<see cref="ExternalReference"/>), AVCC (<see cref="Supply"/>), internal 1.1 V and 2.56 V.
+    /// Parts with another ADMUX layout (tinyAVR) give <paramref name="inputs"/> ("0-3 12:bandgap 13:gnd 15:temp 14:supply": the
+    /// channel numbers that are pins, then the internal ones) and <paramref name="references"/> (one entry per reference
+    /// selection: "vcc aref 1.1 -"). The channel number is then register +8 and the reference number +9; ADMUX keeps
+    /// only ADLAR (bit 5), and the platform maps the part's register bits there.
     /// GPIO output: conversion complete (ADIF &amp;&amp; ADIE); ADIF clears when the CPU enters the ADC vector.
     /// </summary>
     public class AVR_ADC : IBytePeripheral, IKnownSize, IAVRInterruptAcknowledge, Parts.IAnalogInputs
     {
-        public AVR_ADC(IMachine machine, long frequency = 16000000, int vector = -1, int channels = 8, bool temperatureChannel8 = true, bool mux5 = false, int mux5Bit = 3)
+        public AVR_ADC(IMachine machine, long frequency = 16000000, int vector = -1, int channels = 8, bool temperatureChannel8 = true, bool mux5 = false, int mux5Bit = 3,
+                       string inputs = null, string references = null)
         {
             this.vector = vector;
             this.channels = channels;
             this.temperatureChannel8 = temperatureChannel8;
             this.mux5 = mux5;
             this.mux5Bit = mux5Bit;
-            voltages = new double[16];
+            voltages = new double[string.IsNullOrEmpty(inputs) ? 16 : 64];
+            if(!string.IsNullOrEmpty(inputs))
+            {
+                internalInputs = new Dictionary<int, string>();
+                foreach(var item in inputs.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var colon = item.IndexOf(':');
+                    if(colon >= 0)
+                    {
+                        internalInputs[int.Parse(item.Substring(0, colon))] = item.Substring(colon + 1);
+                    }
+                    else
+                    {
+                        this.channels = int.Parse(item.Substring(item.IndexOf('-') + 1)) + 1;
+                    }
+                }
+            }
+            this.references = (references ?? "").Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
             clock = new AVR_CycleClock(machine, this, frequency, "adc");
             IRQ = new GPIO();
             Reset();
         }
 
-        public long Size => 8;
+        public long Size => internalInputs != null ? 10 : 8;
 
         public GPIO IRQ { get; }
 
@@ -66,7 +90,7 @@ namespace Antmicro.Renode.Peripherals.AVR
         public void Reset()
         {
             clock.Reset();
-            adcl = adch = adcsra = adcsrb = admux = didr0 = didr1 = didr2 = 0;
+            adcl = adch = adcsra = adcsrb = admux = muxIndex = refIndex = didr0 = didr1 = didr2 = 0;
             first = true;
             locked = false;
             IRQ.Unset();
@@ -92,6 +116,8 @@ namespace Antmicro.Renode.Peripherals.AVR
             case 5: return didr2;
             case 6: return didr0;
             case 7: return didr1;
+            case 8: return muxIndex;
+            case 9: return refIndex;
             default: return 0;
             }
         }
@@ -129,6 +155,8 @@ namespace Antmicro.Renode.Peripherals.AVR
             case 5: didr2 = value; break;
             case 6: didr0 = value; break;
             case 7: didr1 = value; break;
+            case 8: muxIndex = value; break;
+            case 9: refIndex = value; break;
             default: break;
             }
             Update();
@@ -156,6 +184,17 @@ namespace Antmicro.Renode.Peripherals.AVR
         {
             get
             {
+                if(references.Length > 0)
+                {
+                    var name = refIndex < references.Length ? references[refIndex] : "-";
+                    switch(name)
+                    {
+                    case "vcc": return Supply;
+                    case "aref": return ExternalReference;
+                    case "-": return Supply;    // reserved
+                    default: return double.Parse(name, CultureInfo.InvariantCulture);
+                    }
+                }
                 switch(admux >> 6)
                 {
                 case 0: return ExternalReference;
@@ -168,6 +207,26 @@ namespace Antmicro.Renode.Peripherals.AVR
 
         private double InputVoltage()
         {
+            if(internalInputs != null)
+            {
+                if(internalInputs.TryGetValue(muxIndex, out var source))
+                {
+                    switch(source)
+                    {
+                    case "bandgap": return 1.1;
+                    case "temp": return 0.3 + (Temperature - 25.0) * 0.001;     // about 1 mV (one LSB at 1.1 V) per degree
+                    case "supply": return Supply;
+                    case "supply/4": return Supply / 4;
+                    default: return 0;  // gnd
+                    }
+                }
+                if(muxIndex < channels)
+                {
+                    return voltages[muxIndex];
+                }
+                this.Log(LogLevel.Debug, "differential channel 0x{0:X2} reads 0", muxIndex);
+                return 0;
+            }
             var mux = admux & 0x1F;
             if(mux5 && (adcsrb & (1 << mux5Bit)) != 0)
             {
@@ -247,7 +306,10 @@ namespace Antmicro.Renode.Peripherals.AVR
         private readonly int vector, channels, mux5Bit;
         private readonly bool temperatureChannel8, mux5;
         private readonly double[] voltages;
+        private readonly Dictionary<int, string> internalInputs;
+        private readonly string[] references;
         private readonly AVR_CycleClock clock;
+        private byte muxIndex, refIndex;
         private byte adcl, adch, adcsra, adcsrb, admux, didr0, didr1, didr2, latchedHigh;
         private bool first, locked;
     }

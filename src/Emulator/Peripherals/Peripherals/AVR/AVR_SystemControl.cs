@@ -24,8 +24,9 @@ namespace Antmicro.Renode.Peripherals.AVR
     public class AVR_SystemControl : IAVRRegisterAliasOwner, IAVRInterruptAcknowledge
     {
         public AVR_SystemControl(IMachine machine, CPU.AVR cpu, long frequency = 16000000, string ports = "portb portc portd",
-                                 int watchdogVector = -1, uint bootStart = 0x7000)
+                                 int watchdogVector = -1, uint bootStart = 0x7000, bool watchdogCcp = false)
         {
+            this.watchdogCcp = watchdogCcp;
             this.machine = machine;
             this.cpu = cpu;
             this.frequency = frequency;
@@ -157,7 +158,7 @@ namespace Antmicro.Renode.Peripherals.AVR
                 wdtcsr &= 0x7F;     // WDIF: write 1 to clear
             }
             var protectedBits = (byte)0x2F;     // WDP3, WDE, WDP2:0
-            if(wdce)
+            if(wdce || watchdogCcp)
             {
                 wdtcsr = (byte)((wdtcsr & 0x80) | (value & 0x6F));
                 wdce = false;
@@ -217,6 +218,7 @@ namespace Antmicro.Renode.Peripherals.AVR
         private readonly string[] portNames;
         private readonly int watchdogVector;
         private readonly uint bootStart;
+        private readonly bool watchdogCcp;  // no WDCE: the CCP register unlocks WDTCSR (the key is not checked)
         private readonly AVR_CycleClock watchdog;
         private readonly byte[] gpior = new byte[3];
         private readonly System.Collections.Generic.Dictionary<string, byte> other = new System.Collections.Generic.Dictionary<string, byte>();

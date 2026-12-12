@@ -22,13 +22,16 @@ namespace Antmicro.Renode.Peripherals.AVR
     /// unused position. GPIO outputs 0-7 are INT0-INT7, 8-11 PCINT0-PCINT3 (connect them to the CPU
     /// vectors given by <paramref name="intVector"/> + n and <paramref name="pcintVector"/> + n).
     /// Parts whose INTn vectors are not consecutive (ATmega16: INT0 1, INT1 2, INT2 18) list them in
-    /// <paramref name="intVectors"/> ("1 2 18"); parts without pin-change interrupts set <paramref name="pcintVector"/> to -1.
+    /// <paramref name="intVectors"/> ("1 2 18"), and the same for PCINT groups in <paramref name="pcintVectors"/> (ATtiny2313A:
+    /// "11 19 20"; groups with the same number share that vector); parts without pin-change interrupts set <paramref name="pcintVector"/> to -1.
     /// </summary>
     public class AVR_ExternalInterrupts : IAVRRegisterAliasOwner, INumberedGPIOOutput, IAVRInterruptAcknowledge
     {
-        public AVR_ExternalInterrupts(IMachine machine, string intPins, string pcintPins, int intVector = 1, int pcintVector = 3, string intVectors = null)
+        public AVR_ExternalInterrupts(IMachine machine, string intPins, string pcintPins, int intVector = 1, int pcintVector = 3, string intVectors = null,
+                                      string pcintVectors = null)
         {
             this.intVectors = string.IsNullOrWhiteSpace(intVectors) ? null : Split(intVectors).Select(int.Parse).ToArray();
+            this.pcintVectors = string.IsNullOrWhiteSpace(pcintVectors) ? null : Split(pcintVectors).Select(int.Parse).ToArray();
             this.machine = machine;
             this.intPinNames = Split(intPins);
             this.pcintPinNames = (pcintPins ?? "").Split(';').Select(Split).ToArray();
@@ -100,6 +103,18 @@ namespace Antmicro.Renode.Peripherals.AVR
             {
                 eifr &= (byte)~(1 << n);
                 Update();
+            }
+            if(pcintVectors != null)
+            {
+                for(var g = 0; g < pcintVectors.Length && g < 4; g++)
+                {
+                    if(pcintVectors[g] == vector)
+                    {
+                        pcifr &= (byte)~(1 << g);
+                    }
+                }
+                Update();
+                return;
             }
             n = vector - pcintVector;
             if(pcintVector >= 0 && n >= 0 && n < 4)
@@ -212,6 +227,24 @@ namespace Antmicro.Renode.Peripherals.AVR
                 }
                 Connections[n].Set(active && (eimsk & (1 << n)) != 0);
             }
+            if(pcintVectors != null)
+            {
+                // groups with the same vector (ATtiny861) drive the output of the first one
+                for(var g = 0; g < pcintVectors.Length && g < 4; g++)
+                {
+                    if(Array.IndexOf(pcintVectors, pcintVectors[g]) != g)
+                    {
+                        continue;
+                    }
+                    var active = false;
+                    for(var other = g; other < pcintVectors.Length && other < 4; other++)
+                    {
+                        active |= pcintVectors[other] == pcintVectors[g] && (pcifr & pcicr & (1 << other)) != 0;
+                    }
+                    Connections[8 + g].Set(active);
+                }
+                return;
+            }
             for(var g = 0; g < 4; g++)
             {
                 Connections[8 + g].Set((pcifr & pcicr & (1 << g)) != 0);
@@ -223,6 +256,7 @@ namespace Antmicro.Renode.Peripherals.AVR
         private readonly string[][] pcintPinNames;
         private readonly int intVector, pcintVector;
         private readonly int[] intVectors;
+        private readonly int[] pcintVectors;
         private readonly (AVR_Port, int)[] intPorts = new (AVR_Port, int)[8];
         private readonly byte[] pcmsk = new byte[4];
         private byte eicra, eicrb, eimsk, eifr, pcicr, pcifr;

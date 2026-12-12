@@ -20,13 +20,21 @@ namespace Antmicro.Renode.Peripherals.AVR
     /// OCR4C), fast PWM (WGM41:40 = 00) and phase and frequency correct PWM (01) on the channels whose PWM4x
     /// bit is set; prescaler CS43:0 = clk/2^(n-1) (clocked by the system clock: PLLTM = 0 as Arduino sets it).
     /// Outputs OC4A, OC4B, OC4D (non-inverted; COM4x = 2 clears on match when up-counting) drive the given
-    /// port pins. GPIO outputs: 0 overflow, 1 compare A, 2 compare B, 3 compare D.
+    /// port pins.
+    /// Also Timer/Counter1 of the ATtiny261/461/861 (the same registers) and, with <paramref name="tiny25"/>, of the
+    /// ATtiny25/45/85: 8 bits, TOP is 0xFF unless a PWM1x bit or CTC1 (here bit 7 of TCCR4E) is set, and CTC mode
+    /// does not set the overflow flag. With <paramref name="pllClock"/> PLLCSR (alias "PLLCSR": PCKE, PLLE, PLOCK, LSM)
+    /// clocks the timer with 64 MHz (32 MHz in low-speed mode). GPIO outputs: 0 overflow, 1 compare A, 2 compare B, 3 compare D.
     /// </summary>
     public class AVR_Timer4 : IBytePeripheral, IKnownSize, IAVRRegisterAliasOwner, INumberedGPIOOutput, IAVRInterruptAcknowledge
     {
         public AVR_Timer4(IMachine machine, long frequency = 16000000, int overflowVector = 41, int compareAVector = 38,
-                          int compareBVector = 39, int compareDVector = 40, string outputA = null, string outputB = null, string outputD = null)
+                          int compareBVector = 39, int compareDVector = 40, string outputA = null, string outputB = null, string outputD = null,
+                          bool tiny25 = false, bool pllClock = false)
         {
+            this.frequency = (ulong)frequency;
+            this.tiny25 = tiny25;
+            this.pllClock = pllClock;
             this.machine = machine;
             vectors = new[] { overflowVector, compareAVector, compareBVector, compareDVector };
             outputNames = new[] { outputA, outputB, outputD };
@@ -55,7 +63,7 @@ namespace Antmicro.Renode.Peripherals.AVR
             ocr[2] = 0xFF;      // OCR4C (TOP) resets to 0xFF
             buffer[0] = buffer[1] = buffer[3] = 0;
             buffer[2] = 0xFF;
-            timsk = tifr = dt = 0;
+            timsk = tifr = dt = pllcsr = 0;
             level[0] = level[1] = level[2] = false;
             baseCycle = clock.Now;
             UpdateOutputs();
@@ -107,6 +115,7 @@ namespace Antmicro.Renode.Peripherals.AVR
             case "OCR4C": tc4h = (byte)(buffer[2] >> 8); return (byte)buffer[2];
             case "OCR4D": tc4h = (byte)(buffer[3] >> 8); return (byte)buffer[3];
             case "DT4": return dt;
+            case "PLLCSR": return (byte)((pllcsr & 0xFE) | ((pllcsr >> 1) & 1));     // PLOCK follows PLLE at once
             case "TIMSK4": return timsk;
             case "TIFR4": Advance(); UpdateInterrupts(); return tifr;
             default: return 0;
@@ -125,6 +134,7 @@ namespace Antmicro.Renode.Peripherals.AVR
             case "OCR4C": buffer[2] = v; break;
             case "OCR4D": buffer[3] = v; break;
             case "DT4": dt = value; break;
+            case "PLLCSR": pllcsr = value; break;
             case "TIMSK4": timsk = value; break;
             case "TIFR4": tifr &= (byte)~value; break;
             default: break;
@@ -181,7 +191,27 @@ namespace Antmicro.Renode.Peripherals.AVR
             }
         }
 
-        private uint Top => Math.Max(1u, ocr[2] & 0x3FF);
+        private bool ClearOnTop => !tiny25 || Pwm || (tccr[4] & 0x80) != 0;
+
+        private uint Max => tiny25 ? 0xFFu : 0x3FFu;
+
+        private uint Top => ClearOnTop ? Math.Max(1u, ocr[2] & Max) : Max;
+
+        // timer clock ticks up to a CPU cycle: cycle * pll / (frequency * prescaler)
+        private ulong Ticks(ulong cycle, ulong prescale)
+        {
+            return PllOn ? (ulong)((UInt128)cycle * PllFrequency / (frequency * prescale)) : cycle / prescale;
+        }
+
+        // first CPU cycle at which the timer has counted `ticks`
+        private ulong CycleOf(ulong ticks, ulong prescale)
+        {
+            return PllOn ? (ulong)(((UInt128)ticks * (frequency * prescale) + PllFrequency - 1) / PllFrequency) : ticks * prescale;
+        }
+
+        private bool PllOn => pllClock && (pllcsr & 0x04) != 0;
+
+        private ulong PllFrequency => (pllcsr & 0x80) != 0 ? 32000000UL : 64000000UL;
 
         private void Load()
         {
@@ -202,7 +232,7 @@ namespace Antmicro.Renode.Peripherals.AVR
                 baseCycle = now;
                 return;
             }
-            var ticks = now / p - baseCycle / p;
+            var ticks = Ticks(now, p) - Ticks(baseCycle, p);
             baseCycle = now;
             var top = Top;
             var period = Dual ? 2UL * top : top + 1UL;
@@ -233,7 +263,7 @@ namespace Antmicro.Renode.Peripherals.AVR
             }
             else
             {
-                d = count > top ? 0x3FFUL - count + 1 : top - count + 1;
+                d = count > top ? Max - count + 1UL : top - count + 1;
             }
             foreach(var ch in new[] { 0, 1, 3 })
             {
@@ -275,18 +305,21 @@ namespace Antmicro.Renode.Peripherals.AVR
                 return;
             }
             var next = count + (uint)d;
-            if(next > top || next > 0x3FF)
+            if(next > top || next > Max)
             {
                 count = 0;
-                tifr |= 0x04;
+                if(!tiny25 || Pwm || !ClearOnTop)
+                {
+                    tifr |= 0x04;
+                }
                 if(Pwm)
                 {
                     Load();
                     foreach(var ch in new[] { 0, 1, 3 })
                     {
-                        if(ChannelPwm(ch) && Com(ch) >= 2)
+                        if(ChannelPwm(ch) && Com(ch) != 0)
                         {
-                            level[Out(ch)] = Com(ch) == 2;
+                            level[Out(ch)] = Com(ch) != 3;     // COM = 1: as 2, with the complementary output
                         }
                     }
                     UpdateOutputs();
@@ -325,7 +358,7 @@ namespace Antmicro.Renode.Peripherals.AVR
                 }
                 else if(Dual)
                 {
-                    level[o] = (com == 2) == down;
+                    level[o] = (com != 3) == down;
                 }
                 else
                 {
@@ -388,7 +421,7 @@ namespace Antmicro.Renode.Peripherals.AVR
                 clock.Cancel();
                 return;
             }
-            var target = (baseCycle / p + NextDistance()) * p;
+            var target = Math.Max(clock.Now + 1, CycleOf(Ticks(baseCycle, p) + NextDistance(), p));
             clock.ScheduleAt(target, () =>
             {
                 Advance();
@@ -428,7 +461,9 @@ namespace Antmicro.Renode.Peripherals.AVR
         private readonly bool[] level = new bool[3];
         private readonly (AVR_Port, int)[] outputs = new (AVR_Port, int)[3];
         private byte[] tccr;
-        private byte tc4h, timsk, tifr, dt;
+        private readonly ulong frequency;
+        private readonly bool tiny25, pllClock;
+        private byte tc4h, timsk, tifr, dt, pllcsr;
         private uint count;
         private bool down, resolved;
         private ulong baseCycle;

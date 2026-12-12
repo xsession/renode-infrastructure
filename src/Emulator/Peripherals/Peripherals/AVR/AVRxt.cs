@@ -222,6 +222,7 @@ namespace Antmicro.Renode.Peripherals.AVR
         public void Reset()
         {
             Array.Clear(regs, 0, regs.Length);
+            Changed?.Invoke();
             if(kind == "rstctrl")
             {
                 regs[0] = resetFlags == 0 ? (byte)0x01 : resetFlags;   // PORF after power-on
@@ -273,7 +274,11 @@ namespace Antmicro.Renode.Peripherals.AVR
                 }
             }
             regs[offset] = value;
+            Changed?.Invoke();
         }
+
+        /// <summary>A register was written or reset (PORTMUX: the timers follow their route bits).</summary>
+        public event Action Changed;
 
         /// <summary>RSTCTRL: the flags RSTFR shows after the next reset (e.g. 0x08 WDRF before a watchdog reset).</summary>
         public void SetNextResetFlags(byte flags)
@@ -370,15 +375,35 @@ namespace Antmicro.Renode.Peripherals.AVR
     /// CTRLECLR/SET (+4, +5: RESTART, UPDATE, DIR), INTCTRL (+0x0A), INTFLAGS (+0x0B), TEMP (+0x0F), CNT (+0x20),
     /// PER (+0x26), CMP0-2 (+0x28..+0x2D) and their buffers PERBUF/CMPnBUF (+0x36..+0x3D, loaded at the update
     /// condition). Split mode (two 8-bit timers, LCNT/HCNT, LPER/HPER, LCMPn/HCMPn) counts down as the datasheet
-    /// describes. Outputs WO0-WO5 drive the pins given in <paramref name="outputs"/> ("portb.0 portb.1 ...").
+    /// describes. Outputs WO0-WO5 drive the pins given in <paramref name="outputs"/> ("portb.0 portb.1 ..."). Routing
+    /// follows the register at <paramref name="routeOffset"/> of <paramref name="portmux"/>: on tinyAVR bit n moves WOn
+    /// to its pin in <paramref name="alternateOutputs"/>; on megaAVR 0-series bits 2:0 pick the port from
+    /// <paramref name="routePorts"/> ("porta portb ...") and WOn is its pin n.
     /// <see cref="Prescale"/> is also the CLKTCA clock of the TCBs. GPIO outputs: 0 OVF/LUNF, 1 HUNF, 2-4 CMP0-2.
     /// </summary>
     public class AVRxt_TCA : IBytePeripheral, IKnownSize, INumberedGPIOOutput
     {
-        public AVRxt_TCA(IMachine machine, long frequency = 16000000, string outputs = "")
+        public AVRxt_TCA(IMachine machine, long frequency = 16000000, string outputs = "", AVRxt_SystemBlock portmux = null,
+            int routeOffset = 0, string alternateOutputs = "", string routePorts = "")
         {
             this.machine = machine;
-            outputNames = (outputs ?? "").Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
+            this.portmux = portmux;
+            this.routeOffset = routeOffset;
+            outputNames = SplitNames(outputs);
+            alternateNames = SplitNames(alternateOutputs);
+            portNames = SplitNames(routePorts);
+            if(portmux != null)
+            {
+                portmux.Changed += () =>
+                {
+                    if(resolved && portmux.ReadByte(routeOffset) != route)
+                    {
+                        Advance();
+                        Reroute();
+                        Reconfigure();
+                    }
+                };
+            }
             clock = new AVR_CycleClock(machine, this, frequency, "tca");
             var c = new Dictionary<int, IGPIO>();
             for(var i = 0; i < 5; i++)
@@ -727,26 +752,64 @@ namespace Antmicro.Renode.Peripherals.AVR
         private void StepSplit(ulong ticks)
         {
             // each 8-bit counter counts down from PER to 0; WOn is high while CNT < CMP (non-inverted PWM)
-            ulong lp = (ulong)lper + 1, hp = (ulong)hper + 1;
-            var lUnder = (ulong)lcnt < ticks % lp || ticks >= lp;
-            var hUnder = (ulong)hcnt < ticks % hp || ticks >= hp;
-            lcnt = (int)(((ulong)lcnt + lp - ticks % lp) % lp);
-            hcnt = (int)(((ulong)hcnt + hp - ticks % hp) % hp);
-            if(lUnder)
+            intflags |= StepHalf(ref lcnt, lper, lcmp, ticks, 0x01, 0x10);
+            intflags |= StepHalf(ref hcnt, hper, null, ticks, 0x02, 0);     // HCMPn have no flags
+            UpdateOutputs();
+        }
+
+        private static byte StepHalf(ref int counter, int top, int[] compare, ulong ticks, byte underflow, int match)
+        {
+            var period = (ulong)top + 1;
+            var position = Math.Min((ulong)counter, (ulong)top);
+            var flags = ticks > position ? underflow : (byte)0;
+            for(var i = 0; compare != null && i < 3; i++)
             {
-                intflags |= 1;
+                var distance = (position + period - Math.Min((ulong)compare[i], period)) % period;
+                if(compare[i] <= top && ticks >= (distance == 0 ? period : distance))
+                {
+                    flags |= (byte)(match << i);
+                }
             }
-            if(hUnder)
+            counter = (int)((position + period - ticks % period) % period);
+            return flags;
+        }
+
+        // ticks to the next underflow, compare match or output edge
+        private ulong NextSplitDistance()
+        {
+            return Math.Min(NextHalfDistance(lcnt, lper, lcmp), NextHalfDistance(hcnt, hper, hcmp));
+        }
+
+        private static ulong NextHalfDistance(int counter, int top, int[] compare)
+        {
+            var position = Math.Min(counter, top);
+            var d = position + 1;
+            foreach(var value in compare)
             {
-                intflags |= 2;
+                if(position > value)
+                {
+                    d = Math.Min(d, position - value);          // match
+                }
+                else if(position == value && value > 0)
+                {
+                    d = 1;                                      // rising edge one tick after the match
+                }
             }
+            return (ulong)d;
+        }
+
+        private bool OutputEnabled(int i)
+        {
+            // single mode: CMPnEN = bits 4-6; split mode: LCMPnEN = bits 0-2, HCMPnEN = bits 4-6
+            var bit = Split ? (i < 3 ? 1 << i : 0x10 << (i - 3)) : (i < 3 ? 0x10 << i : 0);
+            return (regs[1] & bit) != 0;
         }
 
         private bool AnyOutput()
         {
-            for(var i = 0; i < 3; i++)
+            for(var i = 0; i < outputs.Count && i < 6; i++)
             {
-                if((regs[1] & (0x10 << i)) != 0 && outputs.Count > i && outputs[i].Item1 != null)
+                if(OutputEnabled(i) && outputs[i].Item1 != null)
                 {
                     return true;
                 }
@@ -756,22 +819,18 @@ namespace Antmicro.Renode.Peripherals.AVR
 
         private void UpdateOutputs()
         {
-            for(var i = 0; i < outputs.Count && i < 6; i++)
+            // two outputs can share a pin (WO0 and WO3 on 8-pin tinyAVR): let the disabled one release it first
+            for(var enabled = 0; enabled < 2; enabled++)
             {
-                var (port, pin) = outputs[i];
-                if(port == null)
+                for(var i = 0; i < outputs.Count; i++)
                 {
-                    continue;
-                }
-                if(Split)
-                {
-                    var en = (regs[1] & (1 << i)) != 0;
-                    var duty = i < 3 ? (lcmp[i] > 0 ? (double)lcmp[i] / (lper + 1) : 0) : (hcmp[i - 3] > 0 ? (double)hcmp[i - 3] / (hper + 1) : 0);
-                    port.SetOverride(pin, en, duty >= 0.5, this);
-                }
-                else if(i < 3)
-                {
-                    port.SetOverride(pin, (regs[1] & (0x10 << i)) != 0 && (regs[0] & 1) != 0, level[i], this);
+                    var (port, pin) = outputs[i];
+                    var drive = OutputEnabled(i) && (Split || (regs[0] & 1) != 0);
+                    if(port == null || drive != (enabled == 1))
+                    {
+                        continue;
+                    }
+                    port.SetOverride(pin, drive, Split ? (i < 3 ? lcnt < lcmp[i] : hcnt < hcmp[i - 3]) : level[i], this);
                 }
             }
         }
@@ -796,12 +855,12 @@ namespace Antmicro.Renode.Peripherals.AVR
             UpdateOutputs();
             UpdateIrq();
             var p = Prescale;
-            if(p == 0 || Split || ((regs[0x0A] & ~intflags & 0x73) == 0 && !AnyOutput()))
+            if(p == 0 || ((regs[0x0A] & ~intflags & 0x73) == 0 && !AnyOutput()))
             {
                 clock.Cancel();
                 return;
             }
-            var target = (baseCycle / p + NextDistance()) * p;
+            var target = (baseCycle / p + (Split ? NextSplitDistance() : NextDistance())) * p;
             clock.ScheduleAt(target, () =>
             {
                 Advance();
@@ -812,14 +871,34 @@ namespace Antmicro.Renode.Peripherals.AVR
 
         private void Resolve()
         {
-            if(resolved)
+            if(!resolved)
             {
-                return;
+                resolved = true;
+                Reroute();
             }
-            resolved = true;
-            foreach(var name in outputNames)
+        }
+
+        private void Reroute()
+        {
+            foreach(var (port, pin) in outputs)
             {
-                var dot = name.LastIndexOf('.');
+                port?.SetOverride(pin, false, false, this);
+            }
+            outputs.Clear();
+            route = portmux == null ? (byte)0 : portmux.ReadByte(routeOffset);
+            for(var i = 0; i < 6; i++)
+            {
+                string name = null;
+                if(portNames.Length > 0)
+                {
+                    name = (route & 7) < portNames.Length ? portNames[route & 7] + "." + i : null;
+                }
+                else
+                {
+                    var names = (route & (1 << i)) != 0 && alternateNames.Length > 0 ? alternateNames : outputNames;
+                    name = i < names.Length ? names[i] : null;
+                }
+                var dot = name?.LastIndexOf('.') ?? -1;
                 AVRxt_Port port = null;
                 if(dot > 0)
                 {
@@ -829,8 +908,16 @@ namespace Antmicro.Renode.Peripherals.AVR
             }
         }
 
+        private static string[] SplitNames(string names)
+        {
+            return (names ?? "").Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
+        }
+
         private readonly IMachine machine;
-        private readonly string[] outputNames;
+        private readonly AVRxt_SystemBlock portmux;
+        private readonly int routeOffset;
+        private readonly string[] outputNames, alternateNames, portNames;
+        private byte route;
         private readonly AVR_CycleClock clock;
         private readonly byte[] regs = new byte[0x40];
         private readonly ushort[] cmp = new ushort[3];
@@ -1561,15 +1648,18 @@ namespace Antmicro.Renode.Peripherals.AVR
     /// megaAVR 0-series ADC0 with the VREF reference selection: CTRLA (+0: ENABLE, RESSEL 8/10 bit, FREERUN),
     /// CTRLB (+1: SAMPNUM accumulation), CTRLC (+2: PRESC, REFSEL internal/VDD/VREFA), MUXPOS (+6), COMMAND
     /// (+8: STCONV), INTCTRL (+0x0A), INTFLAGS (+0x0B: RESRDY), RES (+0x10). The internal reference is chosen in
-    /// VREF.CTRLA (<paramref name="vref"/>, ADC0REFSEL 0.55/1.1/2.5/4.3/1.5 V). A conversion takes 13 ADC
+    /// VREF (<paramref name="vref"/>): ADCnREFSEL, bits 6:4 of CTRLA for ADC0 or of the register at
+    /// <paramref name="vrefRegister"/> (CTRLC for ADC1 on the tinyAVR 1-series): 0.55/1.1/2.5/4.3/1.5 V. Also used
+    /// for the tinyAVR 0/1-series ADC0/ADC1 (INTREF channel 0x1D). A conversion takes 13 ADC
     /// clocks plus the sample time per accumulated sample. Inputs: <see cref="SetVoltage"/> per AIN channel,
     /// internal channels DACREF/temperature/GND. GPIO output: RESRDY.
     /// </summary>
     public class AVRxt_ADC : IBytePeripheral, IKnownSize, Parts.IAnalogInputs
     {
-        public AVRxt_ADC(IMachine machine, AVRxt_SystemBlock vref = null, long frequency = 16000000)
+        public AVRxt_ADC(IMachine machine, AVRxt_SystemBlock vref = null, long frequency = 16000000, int vrefRegister = 0)
         {
             this.vref = vref;
+            this.vrefRegister = vrefRegister;
             clock = new AVR_CycleClock(machine, this, frequency, "adc");
             IRQ = new GPIO();
             Reset();
@@ -1652,11 +1742,17 @@ namespace Antmicro.Renode.Peripherals.AVR
                 case 1: return Supply;
                 case 2: return ExternalReference;
                 default:
-                {
-                    var sel = vref != null ? (vref.ReadByte(0) & 7) : 1;
-                    return new[] { 0.55, 1.1, 2.5, 4.3, 1.5, 1.1, 1.1, 4.3 }[sel];
+                    return InternalReference;
                 }
-                }
+            }
+        }
+
+        private double InternalReference
+        {
+            get
+            {
+                var sel = vref != null ? ((vref.ReadByte(vrefRegister) >> 4) & 7) : 1;
+                return new[] { 0.55, 1.1, 2.5, 4.3, 1.5, 1.1, 1.1, 4.3 }[sel];
             }
         }
 
@@ -1667,6 +1763,7 @@ namespace Antmicro.Renode.Peripherals.AVR
             switch(mux)
             {
             case 0x1C: vin = 0; break;                                          // DACREF0
+            case 0x1D: vin = InternalReference; break;                          // INTREF (tinyAVR 0/1-series)
             case 0x1E: vin = 0.2 + (Temperature + 273.15) * 1.0e-3 * 0.4; break;   // temperature sensor (approximate)
             case 0x1F: vin = 0; break;                                          // GND
             default: vin = mux < voltages.Length ? voltages[mux] : 0; break;
@@ -1691,10 +1788,266 @@ namespace Antmicro.Renode.Peripherals.AVR
         }
 
         private readonly AVRxt_SystemBlock vref;
+        private readonly int vrefRegister;
         private readonly AVR_CycleClock clock;
         private readonly byte[] regs = new byte[0x18];
         private readonly double[] voltages = new double[16];
         private ushort result;
+    }
+
+    /// <summary>
+    /// tinyAVR 2-series ADC0 (12-bit, differential, PGA): CTRLA (+0: ENABLE), CTRLB (+1: PRESC DIV2..DIV64), CTRLC
+    /// (+2: REFSEL VDD/VREFA/1.024/2.048/2.5/4.096 V), INTCTRL/INTFLAGS (+4/+5: RESRDY, SAMPRDY, WCMP, RESOVR,
+    /// SAMPOVR, TRIGOVR; flags are cleared by writing one or by reading RESULT/SAMPLE), STATUS (+6: ADCBUSY), CTRLE
+    /// (+8: SAMPDUR), CTRLF (+9: SAMPNUM, LEFTADJ, FREERUN), COMMAND (+0xA: START, MODE, DIFF), PGACTRL (+0xB: GAIN),
+    /// MUXPOS/MUXNEG (+0xC/+0xD), RESULT (+0x10, 32 bits), SAMPLE (+0x14), WINLT/WINHT (+0x1C/+0x1E).
+    /// Modes: SINGLE_8BIT, SINGLE_12BIT, SERIES (one sample per start until SAMPNUM samples are accumulated),
+    /// BURST (SAMPNUM samples per start); the _SCALING modes shift the sum down to 16 bits. Starts: IMMEDIATE,
+    /// MUXPOS_WRITE, MUXNEG_WRITE, and FREERUN restarts. Differential results are signed. The window comparator sets
+    /// WCMP (WINCM below/above/inside/outside). A sample takes (SAMPDUR + 15) ADC clocks (approximation of the
+    /// data sheet's timing). Not modelled: event start, LOWLAT, the PGA's own timing (GAIN scales the input).
+    /// Inputs: <see cref="SetVoltage"/> per AIN channel; internal GND, VDD/10, TEMPSENSE. GPIO outputs: 0 ERROR
+    /// (RESOVR/SAMPOVR/TRIGOVR), 1 RESRDY, 2 SAMPRDY (WCMP shares RESRDY's vector, as on the device).
+    /// </summary>
+    public class AVRxt_ADC2 : IBytePeripheral, IKnownSize, Parts.IAnalogInputs, INumberedGPIOOutput
+    {
+        public AVRxt_ADC2(IMachine machine, long frequency = 16000000)
+        {
+            clock = new AVR_CycleClock(machine, this, frequency, "adc");
+            var irqs = new Dictionary<int, IGPIO>();
+            for(var i = 0; i < 3; i++)
+            {
+                irqs[i] = new GPIO();
+            }
+            Connections = new System.Collections.ObjectModel.ReadOnlyDictionary<int, IGPIO>(irqs);
+            Reset();
+        }
+
+        public long Size => 0x20;
+
+        public IReadOnlyDictionary<int, IGPIO> Connections { get; }
+
+        public double Supply { get; set; } = 5.0;
+        public double ExternalReference { get; set; } = 5.0;
+        public double Temperature { get; set; } = 25.0;
+
+        public void SetVoltage(int channel, double volts)
+        {
+            if(channel >= 0 && channel < voltages.Length)
+            {
+                voltages[channel] = volts;
+            }
+        }
+
+        public void Reset()
+        {
+            clock.Reset();
+            Array.Clear(regs, 0, regs.Length);
+            result = 0;
+            sample = 0;
+            accumulated = 0;
+            count = 0;
+            Update();
+        }
+
+        public byte ReadByte(long offset)
+        {
+            switch(offset)
+            {
+            case 0x06: return (byte)(clock.Pending ? 1 : 0);
+            case 0x10: case 0x11: case 0x12: case 0x13:
+                if(offset == 0x10)
+                {
+                    regs[0x05] &= 0xFE;     // reading RESULT clears RESRDY
+                    Update();
+                }
+                return (byte)(result >> (int)(8 * (offset - 0x10)));
+            case 0x14: case 0x15:
+                if(offset == 0x14)
+                {
+                    regs[0x05] &= 0xFD;     // reading SAMPLE clears SAMPRDY
+                    Update();
+                }
+                return (byte)(sample >> (int)(8 * (offset - 0x14)));
+            default: return offset < regs.Length ? regs[offset] : (byte)0;
+            }
+        }
+
+        public void WriteByte(long offset, byte value)
+        {
+            switch(offset)
+            {
+            case 0x05: regs[0x05] &= (byte)~value; break;
+            case 0x06: case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: break;
+            case 0x0A:
+                regs[0x0A] = value;
+                if((value & 7) == 0)
+                {
+                    clock.Cancel();
+                    count = 0;
+                    accumulated = 0;
+                }
+                else if((value & 7) == 1)
+                {
+                    Begin();
+                }
+                break;
+            default:
+                if(offset < regs.Length)
+                {
+                    regs[offset] = value;
+                }
+                if((offset == 0x0C && (regs[0x0A] & 7) == 2) || (offset == 0x0D && (regs[0x0A] & 7) == 3))
+                {
+                    Begin();
+                }
+                break;
+            }
+            Update();
+        }
+
+        private int Mode => (regs[0x0A] >> 4) & 7;
+        private int SampleCount => 1 << Math.Min(regs[0x09] & 0x0F, 10);
+
+        private void Begin()
+        {
+            if((regs[0x00] & 1) == 0)
+            {
+                return;
+            }
+            if(clock.Pending)
+            {
+                regs[0x05] |= 0x20;     // TRIGOVR
+                return;
+            }
+            if(Mode != 2 && Mode != 3)
+            {
+                count = 0;
+                accumulated = 0;
+            }
+            var presc = new ulong[] { 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64 }[regs[0x01] & 0x0F];
+            var samples = (Mode == 4 || Mode == 5) ? (ulong)SampleCount : 1;
+            clock.Schedule(samples * presc * (15UL + regs[0x08]), Done);
+        }
+
+        private double Reference
+        {
+            get
+            {
+                switch(regs[0x02] & 7)
+                {
+                case 0: return Supply;
+                case 2: return ExternalReference;
+                case 4: return 1.024;
+                case 5: return 2.048;
+                case 6: return 2.5;
+                case 7: return 4.096;
+                default: return Supply;
+                }
+            }
+        }
+
+        private double Input(int mux)
+        {
+            switch(mux & 0x3F)
+            {
+            case 0x30: return 0;                                            // GND
+            case 0x31: return Supply / 10;                                  // VDDDIV10
+            case 0x32: return 0.2 + (Temperature + 273.15) * 1.0e-3 * 0.4;  // TEMPSENSE (approximate)
+            case 0x33: return 0;                                            // DACREF0
+            default: return (mux & 0x3F) < voltages.Length ? voltages[mux & 0x3F] : 0;
+            }
+        }
+
+        private int Convert()
+        {
+            var diff = (regs[0x0A] & 0x80) != 0;
+            var gain = (regs[0x0B] & 1) != 0 ? (1 << ((regs[0x0B] >> 5) & 7)) : 1;
+            var vin = (Input(regs[0x0C]) - (diff ? Input(regs[0x0D]) : 0)) * gain;
+            var eight = Mode == 0;
+            var max = eight ? 255 : 4095;
+            var code = (int)Math.Floor(vin / Reference * (max + 1));
+            return diff ? Math.Max(-(max + 1), Math.Min(max, code)) : Math.Max(0, Math.Min(max, code));
+        }
+
+        private void Done()
+        {
+            var burst = Mode == 4 || Mode == 5;
+            var series = Mode == 2 || Mode == 3;
+            var n = burst ? SampleCount : 1;
+            for(var i = 0; i < n; i++)
+            {
+                sample = Convert();
+                accumulated += sample;
+                count++;
+            }
+            if((regs[0x05] & 0x02) != 0)
+            {
+                regs[0x05] |= 0x10;     // SAMPOVR
+            }
+            regs[0x05] |= 0x02;         // SAMPRDY
+            if(!series || count >= SampleCount)
+            {
+                long value = accumulated;
+                if(Mode == 3 || Mode == 5)
+                {
+                    value >>= Math.Max(0, (regs[0x09] & 0x0F) - 4);   // scale the sum to 16 bits
+                }
+                if((regs[0x09] & 0x10) != 0 && (Mode == 0 || Mode == 1))
+                {
+                    value <<= Mode == 0 ? 8 : 4;    // LEFTADJ
+                }
+                if((regs[0x05] & 0x01) != 0)
+                {
+                    regs[0x05] |= 0x08;     // RESOVR
+                }
+                result = (uint)value;
+                regs[0x05] |= 0x01;     // RESRDY
+                Window((int)value);
+                count = 0;
+                accumulated = 0;
+            }
+            Update();
+            if((regs[0x09] & 0x20) != 0 && (regs[0x00] & 1) != 0)
+            {
+                Begin();    // FREERUN
+            }
+        }
+
+        private void Window(int value)
+        {
+            var lo = (short)(regs[0x1C] | (regs[0x1D] << 8));
+            var hi = (short)(regs[0x1E] | (regs[0x1F] << 8));
+            bool hit;
+            switch(regs[0x03] & 7)
+            {
+            case 1: hit = value < lo; break;
+            case 2: hit = value > hi; break;
+            case 3: hit = value >= lo && value <= hi; break;
+            case 4: hit = value < lo || value > hi; break;
+            default: hit = false; break;
+            }
+            if(hit)
+            {
+                regs[0x05] |= 0x04;
+            }
+        }
+
+        private void Update()
+        {
+            var flags = regs[0x05] & regs[0x04];
+            Connections[0].Set((flags & 0x38) != 0);
+            Connections[1].Set((flags & 0x05) != 0);
+            Connections[2].Set((flags & 0x02) != 0);
+        }
+
+        private readonly AVR_CycleClock clock;
+        private readonly byte[] regs = new byte[0x20];
+        private readonly double[] voltages = new double[16];
+        private uint result;
+        private int sample;
+        private long accumulated;
+        private int count;
     }
 
     /// <summary>

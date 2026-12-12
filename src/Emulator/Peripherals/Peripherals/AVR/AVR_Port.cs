@@ -24,13 +24,16 @@ namespace Antmicro.Renode.Peripherals.AVR
     /// <item>GPIO inputs 0-7: an external device drives the pin (true = high, false = low). Input 8+n releases
     /// pin n (high impedance: it reads its pull-up, or <see cref="FloatingLevel"/>).</item>
     /// </list>
+    /// With <paramref name="pullUpRegister"/> (ATtiny4/5/9/10/20/40/102/104/441/841/828/1634) the pull-ups come from the PUEx
+    /// register (alias "PUE"), whatever the direction, and PORTx does not control them.
     /// <see cref="PinChanged"/> reports changes of the pin level as the PINx register reads it.
     /// </summary>
-    public class AVR_Port : IBytePeripheral, IKnownSize, INumberedGPIOOutput, IGPIOReceiver, IPinDriveSource,
+    public class AVR_Port : IBytePeripheral, IKnownSize, INumberedGPIOOutput, IGPIOReceiver, IPinDriveSource, IAVRRegisterAliasOwner,
         IRegisterablePeripheral<IGPIOReceiver, NumberRegistrationPoint<int>>, IRegisterablePeripheral<IGPIOSender, NumberRegistrationPoint<int>>
     {
-        public AVR_Port(IMachine machine, int width = 8)
+        public AVR_Port(IMachine machine, int width = 8, bool pullUpRegister = false)
         {
+            this.pullUpRegister = pullUpRegister;
             this.machine = machine;
             this.width = width;
             var c = new Dictionary<int, IGPIO>();
@@ -99,7 +102,7 @@ namespace Antmicro.Renode.Peripherals.AVR
 
         public virtual void Reset()
         {
-            ddr = port = 0;
+            ddr = port = pue = 0;
             for(var i = 0; i < 8; i++)
             {
                 external[i] = null;
@@ -135,6 +138,20 @@ namespace Antmicro.Renode.Peripherals.AVR
             default: return;
             }
             Update();
+        }
+
+        public byte ReadAlias(string register)
+        {
+            return register == "PUE" ? pue : (byte)0;
+        }
+
+        public void WriteAlias(string register, byte value)
+        {
+            if(register == "PUE")
+            {
+                pue = Mask(value);
+                Update();
+            }
         }
 
         public void OnGPIO(int number, bool value)
@@ -205,7 +222,9 @@ namespace Antmicro.Renode.Peripherals.AVR
 
         protected byte Mask(byte value) => (byte)(value & ((1 << width) - 1));
 
-        protected virtual bool PullUp(int i) => !pullUpsDisabled && (ddr & (1 << i)) == 0 && (port & (1 << i)) != 0;
+        protected virtual bool PullUp(int i) => pullUpRegister
+            ? (pue & (1 << i)) != 0
+            : !pullUpsDisabled && (ddr & (1 << i)) == 0 && (port & (1 << i)) != 0;
 
         // what the MCU drives: 1 = high, 0 = low, null = not driving
         private bool? Drive(int i)
@@ -303,7 +322,9 @@ namespace Antmicro.Renode.Peripherals.AVR
         private readonly bool[] overrideEnabled = new bool[8];
         private readonly bool[] overrideLevel = new bool[8];
         private readonly List<(object, bool)>[] overrideClaims = Enumerable.Range(0, 8).Select(_ => new List<(object, bool)>()).ToArray();
+        private readonly bool pullUpRegister;
         protected byte ddr, port;
+        private byte pue;
         private byte lastLevels, lastDriveHigh, lastPullsLow;
         private bool pullUpsDisabled;
     }
