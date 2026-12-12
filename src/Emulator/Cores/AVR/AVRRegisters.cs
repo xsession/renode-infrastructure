@@ -35,7 +35,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
                 throw new RecoverableException($"Wrong register index: {register}");
             }
-            return GetRegisterValue32(r.Index);
+            return RegisterValue.Create(GetRegisterValue32(r.Index), (uint)r.Width);
         }
 
         public override IEnumerable<CPURegister> GetRegisters()
@@ -160,9 +160,9 @@ namespace Antmicro.Renode.Peripherals.CPU
             { AVRRegisters.R29,   new CPURegister(29, 8, isGeneral: true,  isReadonly: false, aliases: new[] { "R29", "YH" }) },
             { AVRRegisters.R30,   new CPURegister(30, 8, isGeneral: true,  isReadonly: false, aliases: new[] { "R30", "ZL" }) },
             { AVRRegisters.R31,   new CPURegister(31, 8, isGeneral: true,  isReadonly: false, aliases: new[] { "R31", "ZH" }) },
-            { AVRRegisters.PC,    new CPURegister(32, 32, isGeneral: false, isReadonly: false, aliases: new[] { "PC"   }) },
-            { AVRRegisters.SREG,  new CPURegister(33, 8,  isGeneral: false, isReadonly: false, aliases: new[] { "SREG" }) },
-            { AVRRegisters.SP,    new CPURegister(34, 16, isGeneral: false, isReadonly: false, aliases: new[] { "SP"   }) },
+            { AVRRegisters.SREG,  new CPURegister(32, 8,  isGeneral: true,  isReadonly: false, aliases: new[] { "SREG" }) },
+            { AVRRegisters.SP,    new CPURegister(33, 16, isGeneral: true,  isReadonly: false, aliases: new[] { "SP"   }) },
+            { AVRRegisters.PC,    new CPURegister(34, 32, isGeneral: true,  isReadonly: false, aliases: new[] { "PC"   }) },
             { AVRRegisters.RAMPZ, new CPURegister(35, 8,  isGeneral: false, isReadonly: false, aliases: new[] { "RAMPZ"}) },
             { AVRRegisters.EIND,  new CPURegister(36, 8,  isGeneral: false, isReadonly: false, aliases: new[] { "EIND" }) },
         };
@@ -178,9 +178,9 @@ namespace Antmicro.Renode.Peripherals.CPU
         R20 = 20,  R21 = 21,  R22 = 22,  R23 = 23,
         R24 = 24,  R25 = 25,  R26 = 26,  R27 = 27,
         R28 = 28,  R29 = 29,  R30 = 30,  R31 = 31,
-        PC   = 32,
-        SREG = 33,
-        SP   = 34,
+        SREG = 32,
+        SP   = 33,
+        PC   = 34,
         RAMPZ = 35,
         EIND  = 36,
     }

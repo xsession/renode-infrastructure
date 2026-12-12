@@ -27,7 +27,8 @@ namespace Antmicro.Renode.Peripherals.CPU
     /// <summary>
     /// 8-bit AVR CPU (classic megaAVR "AVRe/AVRe+" and megaAVR-0 "AVRxt"). Instructions run in the
     /// avr_core interpreter in tlib; cpuType selects the device (atmega328p, atmega32u4, atmega2560,
-    /// atmega1280, atmega1284p, atmega4809, atmega4808, atmega168, attiny85).
+    /// atmega1280, atmega1284(p), atmega644(p), atmega324p, atmega164p, atmega16(a), atmega32(a), atmega8,
+    /// atmega88, atmega48, atmega168, the 0-series atmega4809/4808/3209/3208/1609/1608/809/808, attiny85).
     ///
     /// Bus layout: program memory at 0x000000 (byte addresses; the PC is a byte address), data-space
     /// address a at 0x800000 + a. R0-R31, SREG, SP, RAMPZ and EIND are inside the CPU.
@@ -46,8 +47,18 @@ namespace Antmicro.Renode.Peripherals.CPU
         public AVR(string cpuType, IMachine machine)
             : base(cpuType, machine, Endianess.LittleEndian)
         {
-            IsAVRxt = cpuType == "atmega4809" || cpuType == "atmega4808";
+            // megaAVR 0-series: ATmega4809/4808/3209/3208/1609/1608/809/808
+            IsAVRxt = System.Text.RegularExpressions.Regex.IsMatch(cpuType, "^atmega[0-9]{1,2}0[89]$");
             sleepControlAddress = IsAVRxt ? 0x800050u : 0x800053u;
+            // A watchpoint hit halts the CPU from inside an instruction (a bus hook); ask tlib to leave the
+            // translation block after that instruction, so the debugger sees the PC right after the access.
+            Halted += _ =>
+            {
+                if(OnPossessedThread)
+                {
+                    TlibSetReturnRequest();
+                }
+            };
         }
 
         public const ulong DataBase = 0x800000;
@@ -83,6 +94,18 @@ namespace Antmicro.Renode.Peripherals.CPU
                 TlibSetApplicationStart(value);
             }
         }
+
+        /// <summary>
+        /// Bus address of the register whose bit <see cref="SleepEnableMask"/> enables SLEEP: SMCR (0x800053) on
+        /// classic parts, SLPCTRL.CTRLA (0x800050) on AVRxt. The older parts (ATmega16/32/8) keep SE in MCUCR.
+        /// </summary>
+        public ulong SleepControlAddress
+        {
+            get => sleepControlAddress;
+            set => sleepControlAddress = value;
+        }
+
+        public byte SleepEnableMask { get; set; } = 1;
 
         /// <summary>Vector table at the start of the boot section (MCUCR.IVSEL) or at 0.</summary>
         public void SetVectorBase(uint byteAddress)
@@ -197,7 +220,7 @@ namespace Antmicro.Renode.Peripherals.CPU
         [Export]
         private int AvrSleep()
         {
-            var enabled = (machine.SystemBus.ReadByte(sleepControlAddress, this) & 1) != 0;
+            var enabled = (machine.SystemBus.ReadByte(sleepControlAddress, this) & SleepEnableMask) != 0;
             if(enabled)
             {
                 Sleeping?.Invoke();
@@ -247,7 +270,7 @@ namespace Antmicro.Renode.Peripherals.CPU
         }
 
         private readonly SortedSet<int> pending = new SortedSet<int>();
-        private readonly ulong sleepControlAddress;
+        private ulong sleepControlAddress;
         private bool level0Executing;
         private uint applicationStart;
         private List<IAVRInterruptAcknowledge> acknowledgers;

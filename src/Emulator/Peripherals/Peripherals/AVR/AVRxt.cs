@@ -275,12 +275,93 @@ namespace Antmicro.Renode.Peripherals.AVR
             regs[offset] = value;
         }
 
+        /// <summary>RSTCTRL: the flags RSTFR shows after the next reset (e.g. 0x08 WDRF before a watchdog reset).</summary>
+        public void SetNextResetFlags(byte flags)
+        {
+            resetFlags = flags;
+        }
+
         private readonly IMachine machine;
         private readonly string kind;
         private readonly long size;
         private readonly CPU.AVR cpu;
         private readonly byte[] regs;
         private byte resetFlags;
+    }
+
+    /// <summary>
+    /// megaAVR 0-series watchdog (WDT): CTRLA (+0: PERIOD bits 3:0 = 8 ... 8K cycles of the 1.024 kHz CLK_WDT, WINDOW
+    /// bits 7:4), STATUS (+1: SYNCBUSY always 0, LOCK bit 7). WDR restarts the period; at its end the chip resets
+    /// with RSTCTRL.RSTFR.WDRF. Not modelled: the window mode's early-WDR reset, the CCP protection of CTRLA.
+    /// </summary>
+    public class AVRxt_WDT : IBytePeripheral, IKnownSize
+    {
+        public AVRxt_WDT(IMachine machine, CPU.AVR cpu, AVRxt_SystemBlock rstctrl)
+        {
+            this.machine = machine;
+            this.rstctrl = rstctrl;
+            clock = new AVR_CycleClock(machine, this, 1024, "wdt");
+            cpu.WatchdogReset += Restart;
+            Reset();
+        }
+
+        public long Size => 0x10;
+
+        public void Reset()
+        {
+            clock.Cancel();
+            ctrla = 0;
+            status = 0;
+        }
+
+        public byte ReadByte(long offset)
+        {
+            switch(offset)
+            {
+            case 0: return ctrla;
+            case 1: return status;
+            default: return 0;
+            }
+        }
+
+        public void WriteByte(long offset, byte value)
+        {
+            switch(offset)
+            {
+            case 0:
+                if((status & 0x80) != 0)
+                {
+                    return;     // locked
+                }
+                ctrla = value;
+                Restart();
+                break;
+            case 1:
+                status |= (byte)(value & 0x80);   // LOCK can only be set
+                break;
+            }
+        }
+
+        private void Restart()
+        {
+            var period = ctrla & 0x0F;
+            if(period == 0 || period > 0x0B)
+            {
+                clock.Cancel();
+                return;
+            }
+            clock.Schedule(4UL << period, () =>
+            {
+                this.Log(LogLevel.Info, "watchdog time-out: reset");
+                rstctrl.SetNextResetFlags(0x08);
+                machine.RequestReset();
+            });
+        }
+
+        private readonly IMachine machine;
+        private readonly AVRxt_SystemBlock rstctrl;
+        private readonly AVR_CycleClock clock;
+        private byte ctrla, status;
     }
 
     /// <summary>

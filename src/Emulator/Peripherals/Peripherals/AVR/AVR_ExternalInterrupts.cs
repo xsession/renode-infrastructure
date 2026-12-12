@@ -21,11 +21,14 @@ namespace Antmicro.Renode.Peripherals.AVR
     /// PCINT groups separated by ';' with up to 8 pins each ("portb.0 ... portb.7; portc.0 ..."); "-" for an
     /// unused position. GPIO outputs 0-7 are INT0-INT7, 8-11 PCINT0-PCINT3 (connect them to the CPU
     /// vectors given by <paramref name="intVector"/> + n and <paramref name="pcintVector"/> + n).
+    /// Parts whose INTn vectors are not consecutive (ATmega16: INT0 1, INT1 2, INT2 18) list them in
+    /// <paramref name="intVectors"/> ("1 2 18"); parts without pin-change interrupts set <paramref name="pcintVector"/> to -1.
     /// </summary>
     public class AVR_ExternalInterrupts : IAVRRegisterAliasOwner, INumberedGPIOOutput, IAVRInterruptAcknowledge
     {
-        public AVR_ExternalInterrupts(IMachine machine, string intPins, string pcintPins, int intVector = 1, int pcintVector = 3)
+        public AVR_ExternalInterrupts(IMachine machine, string intPins, string pcintPins, int intVector = 1, int pcintVector = 3, string intVectors = null)
         {
+            this.intVectors = string.IsNullOrWhiteSpace(intVectors) ? null : Split(intVectors).Select(int.Parse).ToArray();
             this.machine = machine;
             this.intPinNames = Split(intPins);
             this.pcintPinNames = (pcintPins ?? "").Split(';').Select(Split).ToArray();
@@ -92,14 +95,14 @@ namespace Antmicro.Renode.Peripherals.AVR
 
         public void InterruptAcknowledged(int vector)
         {
-            var n = vector - intVector;
+            var n = intVectors != null ? Array.IndexOf(intVectors, vector) : vector - intVector;
             if(n >= 0 && n < 8 && Sense(n) != 0)
             {
                 eifr &= (byte)~(1 << n);
                 Update();
             }
             n = vector - pcintVector;
-            if(n >= 0 && n < 4)
+            if(pcintVector >= 0 && n >= 0 && n < 4)
             {
                 pcifr &= (byte)~(1 << n);
                 Update();
@@ -219,6 +222,7 @@ namespace Antmicro.Renode.Peripherals.AVR
         private readonly string[] intPinNames;
         private readonly string[][] pcintPinNames;
         private readonly int intVector, pcintVector;
+        private readonly int[] intVectors;
         private readonly (AVR_Port, int)[] intPorts = new (AVR_Port, int)[8];
         private readonly byte[] pcmsk = new byte[4];
         private byte eicra, eicrb, eimsk, eifr, pcicr, pcifr;
