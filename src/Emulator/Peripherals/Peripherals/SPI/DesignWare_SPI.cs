@@ -579,6 +579,8 @@ namespace Antmicro.Renode.Peripherals.SPI
 
             if(slaveSelect == 0)
             {
+                // nobody selected: data written to the FIFO waits for the next selection
+                slaveId = 0;
                 return false;
             }
 

@@ -231,7 +231,7 @@ namespace Antmicro.Renode.Peripherals.GPIOPort
                     writeCallback: (_, val) =>
                     {
                         var bits = BitHelper.GetBits((uint)val);
-                        for(int i = 0; i < bits.Length; i++)
+                        for(int i = 0; i < numberOfGPIOS; i++)
                         {
                             if(PortDataDirection[i] == PinDirection.Output)
                             {
