@@ -64,7 +64,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             Contrast = 0x7F;
             mode = 2;
             colStart = 0;
-            colEnd = 127;
+            colEnd = ramColumns - 1;
             pageStart = 0;
             pageEnd = 7;
             column = 0;
@@ -275,7 +275,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             }
         }
 
-        private int Parameters(byte c)
+        protected virtual int Parameters(byte c)
         {
             if(pageAddressingOnly)
             {
@@ -324,7 +324,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             Execute(new[] { b });
         }
 
-        private void Execute(byte[] c)
+        protected virtual void Execute(byte[] c)
         {
             var b = c[0];
             if(b <= 0x0F)
@@ -352,7 +352,7 @@ namespace Antmicro.Renode.Peripherals.Parts
                 switch(b)
                 {
                 case 0x20: mode = c[1] & 3; break;
-                case 0x21: colStart = c[1] & 127; colEnd = c[2] & 127; column = colStart; break;
+                case 0x21: colStart = Column(c[1]); colEnd = Column(c[2]); column = colStart; break;
                 case 0x22: pageStart = c[1] & 7; pageEnd = c[2] & 7; page = pageStart; break;
                 case 0x81: Contrast = c[1]; break;
                 case 0xA0: segRemap = false; break;
@@ -371,6 +371,11 @@ namespace Antmicro.Renode.Peripherals.Parts
                 default: break;     // timing, charge pump, scrolling: no visible effect here
                 }
             }
+        }
+
+        private int Column(byte b)
+        {
+            return ramColumns == 128 ? b & 127 : Math.Min(b, ramColumns - 1);
         }
 
         private readonly byte[] gddram;
