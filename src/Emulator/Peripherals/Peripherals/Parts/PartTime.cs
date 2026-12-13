@@ -20,6 +20,11 @@ namespace Antmicro.Renode.Peripherals.Parts
         /// <summary>Virtual time in seconds, exact to the CPU instruction (the CPU reports its progress first).</summary>
         public static double Now(IMachine machine)
         {
+            if(machine.ClockSource is BaseClockSource clock && clock.UpdateInProgress)
+            {
+                // a pin edge made by a hardware timer: the CPU cannot report its progress in the middle of it
+                return clock.CurrentValue.TotalSeconds;
+            }
             if(machine.SystemBus.TryGetCurrentCPU(out var c) && c is BaseCPU b && b.OnPossessedThread)
             {
                 b.SyncTime();

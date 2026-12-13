@@ -265,6 +265,12 @@ namespace Antmicro.Renode.Time
             }
         }
 
+        /// <summary>
+        /// The calling thread is inside an update of this clock source, e.g. in a timer's LimitReached handler.
+        /// <see cref="CurrentValue"/> is exact then; asking the CPU to synchronise its time would wait forever.
+        /// </summary>
+        public bool UpdateInProgress => updateAlreadyInProgress.Value;
+
         public virtual TimeInterval CurrentValue
         {
             get
