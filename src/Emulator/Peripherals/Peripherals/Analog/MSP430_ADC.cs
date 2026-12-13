@@ -65,8 +65,8 @@ namespace Antmicro.Renode.Peripherals.Analog
                         PerformConversion();
                     return;
                 case 0x02: ctl1 = value; return;
-                case 0x04: ifg = value; return;
-                case 0x06: ie = value; return;
+                case 0x04: ifg = value; IRQ.Set((ifg & ie) != 0); return;
+                case 0x06: ie = value; IRQ.Set((ifg & ie) != 0); return;
                 case 0x08: return; // IV read-only
             }
 
@@ -75,6 +75,33 @@ namespace Antmicro.Renode.Peripherals.Analog
                 mctl[offset - 0x10] = (byte)value;
                 return;
             }
+        }
+
+        // ADC12 of the F1xx, F2xx and F4xx: MCTL0-15 at 0x80 and MEM0-15 at 0x140, away from the control registers at 0x1A0.
+        [ConnectionRegion("memoryControl")]
+        public byte ReadMemoryControl(long offset)
+        {
+            return mctl[offset];
+        }
+
+        [ConnectionRegion("memoryControl")]
+        public void WriteMemoryControl(long offset, byte value)
+        {
+            mctl[offset] = value;
+        }
+
+        [ConnectionRegion("memory")]
+        public ushort ReadMemory(long offset)
+        {
+            ifg &= (ushort)~(1 << (int)(offset / 2));          // reading a result clears its flag
+            IRQ.Set((ifg & ie) != 0);
+            return mem[offset / 2];
+        }
+
+        [ConnectionRegion("memory")]
+        public void WriteMemory(long offset, ushort value)
+        {
+            mem[offset / 2] = value;
         }
 
         public void SetChannelValue(int channel, ushort value)
@@ -86,6 +113,7 @@ namespace Antmicro.Renode.Peripherals.Analog
         public void Reset()
         {
             ctl0 = 0; ctl1 = 0; ifg = 0; ie = 0; iv = 0;
+            IRQ.Unset();
             Array.Clear(mem, 0, mem.Length);
             Array.Clear(mctl, 0, mctl.Length);
         }
@@ -103,11 +131,7 @@ namespace Antmicro.Renode.Peripherals.Analog
 
             ctl0 &= unchecked((ushort)~ADC12SC); // auto-clear
 
-            if((ie & (1 << startCh)) != 0)
-            {
-                IRQ.Set();
-                IRQ.Unset();
-            }
+            IRQ.Set((ifg & ie) != 0);
         }
 
         private const ushort ADC12ON = 0x0010;
