@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Linq;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
@@ -71,6 +72,7 @@ namespace Antmicro.Renode.Peripherals.AVR
         public void Reset()
         {
             clock.Reset();
+            prescalerHeld = prescalerWaits = false;
             tccra = tccrb = tccrc = timsk = tifr = assr = 0;
             count = 0;
             down = false;
@@ -121,11 +123,12 @@ namespace Antmicro.Renode.Peripherals.AVR
         {
             Resolve();
             Advance();
+            var stopped = ClockSelect == 0;
             if(bits == 8)
             {
                 switch(offset)
                 {
-                case 0: tccra = value; break;
+                case 0: tccra = (byte)(value & 0xF3); break;
                 case 1:
                     tccrb = (byte)(value & 0x0F);
                     if((value & 0xC0) != 0)
@@ -143,7 +146,7 @@ namespace Antmicro.Renode.Peripherals.AVR
             {
                 switch(offset)
                 {
-                case 0: tccra = value; break;
+                case 0: tccra = (byte)(value & (channels > 2 ? 0xFF : 0xF3)); break;
                 case 1: tccrb = (byte)(value & 0xDF); break;
                 case 2:
                     if((value & 0xE0) != 0)
@@ -158,6 +161,18 @@ namespace Antmicro.Renode.Peripherals.AVR
                 case 12: WriteOcr(2, (uint)(temp << 8) | value); break;
                 case 5: case 7: case 9: case 11: case 13: temp = value; break;
                 default: break;
+                }
+            }
+            if(stopped && ClockSelect != 0)
+            {
+                baseCycle = clock.Now + 1;
+                if(prescalerWaits)
+                {
+                    foreach(var timer in Peers())
+                    {
+                        timer.prescalerWaits = false;
+                        timer.prescalerStart = baseCycle;
+                    }
                 }
             }
             Reconfigure();
@@ -181,7 +196,7 @@ namespace Antmicro.Renode.Peripherals.AVR
             Advance();
             switch(register)
             {
-            case "TIMSK": timsk = value; break;
+            case "TIMSK": timsk = (byte)(value & (bits == 16 ? 0x20 : 0) | value & (2 << channels) - 1); break;
             case "TIFR": tifr &= (byte)~value; break;
             case "ASSR": assr = (byte)(value & 0x60); break;
             default: break;
@@ -309,30 +324,61 @@ namespace Antmicro.Renode.Peripherals.AVR
         private void SetCount(uint value)
         {
             count = value & max;
-            baseCycle = clock.Now;
+            baseCycle = clock.Now + 1;              // the count goes on one clock after the write
         }
 
         private void WriteOcr(int channel, uint value)
         {
             value &= max;
             ocrBuffer[channel] = value;
-            if(!Buffered || ClockSelect == 0)
+            if(!Buffered)
             {
                 ocr[channel] = value;
             }
         }
+
+        /// <summary>
+        /// GTCCR: the prescaler starts again from zero, or stands still while TSM is set. When no timer on it runs it
+        /// also waits for the first one to start (so an ATmega328P does).
+        /// </summary>
+        public void ResetPrescaler(bool hold)
+        {
+            Advance();
+            prescalerStart = clock.Now + 1;
+            prescalerHeld = hold;
+            prescalerWaits = !hold && Peers().All(t => t.ClockSelect == 0);
+            ScheduleNext();
+        }
+
+        // the timers on the same prescaler, this one included
+        private IEnumerable<AVR_Timer> Peers() => machine.GetPeripheralsOfType<AVR_Timer>().Where(t => t.asynchronous == asynchronous);
+
+        public void ReleasePrescaler()
+        {
+            if(prescalerHeld)
+            {
+                ResetPrescaler(false);
+            }
+        }
+
+        public bool Asynchronous => asynchronous;
 
         // bring the counter up to the present
         private void Advance()
         {
             var now = clock.Now;
             var p = Prescale;
-            if(p == 0)
+            if(p == 0 || prescalerHeld)
             {
                 baseCycle = now;
                 return;
             }
-            var ticks = now / p - baseCycle / p;
+            baseCycle = Math.Max(baseCycle, prescalerStart);
+            if(now <= baseCycle)
+            {
+                return;
+            }
+            var ticks = (now - prescalerStart) / p - (baseCycle - prescalerStart) / p;
             baseCycle = now;
             if(ticks > 0)
             {
@@ -379,6 +425,14 @@ namespace Antmicro.Renode.Peripherals.AVR
                 var d = NextDistance(top, dual);
                 if(ticks < d)
                 {
+                    if(dual && count == 0)
+                    {
+                        tifr |= 1;
+                        if(mode == Kind.PhaseFrequency)
+                        {
+                            LoadBuffers();
+                        }
+                    }
                     count = down ? count - (uint)ticks : count + (uint)ticks;
                     return;
                 }
@@ -391,6 +445,10 @@ namespace Antmicro.Renode.Peripherals.AVR
         private ulong NextDistance(uint top, bool dual)
         {
             ulong d;
+            if(dual && count == 0)
+            {
+                down = false;                       // at BOTTOM the count always turns up
+            }
             if(dual)
             {
                 d = down ? count : (count >= top ? 1UL : top - count);
@@ -415,6 +473,10 @@ namespace Antmicro.Renode.Peripherals.AVR
                     d = Math.Min(d, count - v);
                 }
             }
+            if(!dual && TopIsIcr && count < top)
+            {
+                d = Math.Min(d, top - count);       // the capture flag is set there
+            }
             return Math.Max(1UL, d);
         }
 
@@ -423,6 +485,14 @@ namespace Antmicro.Renode.Peripherals.AVR
             var mode = Mode;
             if(dual)
             {
+                if(!down && count == 0)
+                {
+                    tifr |= 1;                      // leaving BOTTOM, also when the count was written there
+                    if(mode == Kind.PhaseFrequency)
+                    {
+                        LoadBuffers();
+                    }
+                }
                 count = down ? count - (uint)d : count + (uint)d;
                 if(!down && count >= top)
                 {
@@ -488,9 +558,11 @@ namespace Antmicro.Renode.Peripherals.AVR
 
         private void LoadBuffers()
         {
+            // the modes with a fixed TOP of 8, 9 or 10 bits take only as many bits of the compare values
+            var width = !Buffered || TopIsIcr || TopIsOcrA || bits == 8 ? max : Top;
             for(var i = 0; i < 3; i++)
             {
-                ocr[i] = ocrBuffer[i];
+                ocr[i] = ocrBuffer[i] & width;
             }
         }
 
@@ -615,7 +687,7 @@ namespace Antmicro.Renode.Peripherals.AVR
             {
                 down = false;   // single-slope modes count up only
             }
-            if(ClockSelect == 0 || !Buffered)
+            if(!Buffered)
             {
                 LoadBuffers();
             }
@@ -628,7 +700,7 @@ namespace Antmicro.Renode.Peripherals.AVR
         {
             var p = Prescale;
             var needed = (timsk & ~tifr & 0x2F) != 0 || AnyOutputActive();
-            if(p == 0 || !needed)
+            if(p == 0 || prescalerHeld || !needed)
             {
                 clock.Cancel();
                 return;
@@ -639,8 +711,8 @@ namespace Antmicro.Renode.Peripherals.AVR
                 d = max - count + 1;
             }
             // the cycle of the d-th prescaled tick from baseCycle
-            var target = (baseCycle / p + d) * p;
-            clock.ScheduleAt(target, OnAlarm);
+            var target = prescalerStart + ((baseCycle - prescalerStart) / p + d) * p;
+            clock.ScheduleAt(target + InterruptDelay, OnAlarm);
         }
 
         private void OnAlarm()
@@ -708,6 +780,8 @@ namespace Antmicro.Renode.Peripherals.AVR
             }
         }
 
+        private const ulong InterruptDelay = 2;     // from the match to the core seeing the request, measured on an ATmega328P
+
         private readonly IMachine machine;
         private readonly int bits, channels;
         private readonly bool asynchronous;
@@ -723,6 +797,7 @@ namespace Antmicro.Renode.Peripherals.AVR
         private byte tccra, tccrb, tccrc, timsk, tifr, assr, temp;
         private uint count, icr;
         private bool down, resolved;
-        private ulong baseCycle;
+        private ulong baseCycle, prescalerStart;
+        private bool prescalerHeld, prescalerWaits;
     }
 }

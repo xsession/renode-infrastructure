@@ -31,6 +31,7 @@ namespace Antmicro.Renode.Peripherals.AVR
             this.cpu = cpu;
             this.frequency = frequency;
             this.portNames = ports.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
+            this.hasJtag = Array.IndexOf(portNames, "porta") >= 0 || Array.IndexOf(portNames, "portf") >= 0;
             this.watchdogVector = watchdogVector;
             this.bootStart = bootStart;
             watchdog = new AVR_CycleClock(machine, this, frequency, "wdt");
@@ -91,7 +92,7 @@ namespace Antmicro.Renode.Peripherals.AVR
                 {
                     mcucr = (byte)((mcucr & ~0x02) | (value & 0x02));
                 }
-                mcucr = (byte)((mcucr & 0x02) | (value & 0xF1));
+                mcucr = (byte)((mcucr & 0x02) | (value & (hasJtag ? 0xB1 : 0x31)));     // BODS (bit 6) needs its own sequence and lasts 3 cycles
                 if((value & 0x01) == 0)
                 {
                     mcucr &= 0xFE;
@@ -121,6 +122,21 @@ namespace Antmicro.Renode.Peripherals.AVR
             case "GPIOR0": gpior[0] = value; break;
             case "GPIOR1": gpior[1] = value; break;
             case "GPIOR2": gpior[2] = value; break;
+            case "GTCCR":                           // without TSM the reset bits clear themselves
+                other[register] = (byte)((value & 0x80) != 0 ? value & 0x83 : 0);
+                foreach(var timer in machine.GetPeripheralsOfType<AVR_Timer>())
+                {
+                    if((value & (timer.Asynchronous ? 2 : 1)) != 0)
+                    {
+                        timer.ResetPrescaler((value & 0x80) != 0);
+                    }
+                    else
+                    {
+                        timer.ReleasePrescaler();
+                    }
+                }
+                break;
+            case "ACSR": other[register] = (byte)(value & 0xCF); break;      // ACI is cleared by writing 1; ACO is read only
             default: other[register] = value; break;   // registers without behaviour (GTCCR, ACSR, XMCRA, ...)
             }
         }
@@ -216,6 +232,7 @@ namespace Antmicro.Renode.Peripherals.AVR
         private readonly CPU.AVR cpu;
         private readonly long frequency;
         private readonly string[] portNames;
+        private readonly bool hasJtag;      // the larger parts: JTD in MCUCR
         private readonly int watchdogVector;
         private readonly uint bootStart;
         private readonly bool watchdogCcp;  // no WDCE: the CCP register unlocks WDTCSR (the key is not checked)

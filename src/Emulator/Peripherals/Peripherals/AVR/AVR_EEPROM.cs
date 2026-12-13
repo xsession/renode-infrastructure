@@ -107,7 +107,7 @@ namespace Antmicro.Renode.Peripherals.AVR
                 break;
             case 1: eedr = value; break;
             case 2: eear = (ushort)((eear & 0xFF00) | value); break;
-            case 3: eear = (ushort)((eear & 0x00FF) | (value << 8)); break;
+            case 3: eear = (ushort)(((eear & 0x00FF) | (value << 8)) & (size - 1)); break;
             default: break;
             }
             Update();

@@ -76,6 +76,13 @@ namespace Antmicro.Renode.Peripherals.CPU
             // by default do nothing
         }
 
+        /// <summary>
+        /// Instructions executed but not yet in the reported time, because they are shorter than its smallest step: at
+        /// 16 MIPS one instruction is 62.5 ns, so virtual time moves on with every second one. For models that count
+        /// the CPU's cycles; correct after <see cref="SyncTime"/> on the CPU's own thread.
+        /// </summary>
+        public ulong InstructionsAheadOfTime => executedResiduum;
+
         public ulong Step(int count = 1)
         {
             if(isAborted)

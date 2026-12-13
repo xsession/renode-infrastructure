@@ -83,17 +83,26 @@ namespace Antmicro.Renode.Peripherals.AVR
         {
             get
             {
+                var ahead = 0UL;
                 if(machine.SystemBus.TryGetCurrentCPU(out var c) && c is BaseCPU b && b.OnPossessedThread)
                 {
                     b.SyncTime();
+                    ahead = b.InstructionsAheadOfTime * (ulong)Frequency / (b.PerformanceInMips * 1000000UL);
                 }
-                return clock.Value;
+                // never backwards: an event of the same moment comes without the cycles the CPU is ahead
+                return last = Math.Max(last, clock.Value + ahead);
             }
         }
 
         public bool Pending => action != null;
 
         public void Schedule(ulong cyclesFromNow, Action onAlarm)
+        {
+            ScheduleAt(Now + cyclesFromNow, onAlarm);
+        }
+
+        // the alarm counts from the reported time, which Now has just brought up to date
+        private void Start(ulong cyclesFromNow, Action onAlarm)
         {
             alarm.Enabled = false;
             alarm.Value = 0;
@@ -105,7 +114,8 @@ namespace Antmicro.Renode.Peripherals.AVR
         public void ScheduleAt(ulong cycle, Action onAlarm)
         {
             var now = Now;
-            Schedule(cycle > now ? cycle - now : 1, onAlarm);
+            now = Math.Min(now, clock.Value);
+            Start(cycle > now ? cycle - now : 1, onAlarm);
         }
 
         public void Cancel()
@@ -124,5 +134,6 @@ namespace Antmicro.Renode.Peripherals.AVR
         private readonly LimitTimer alarm;
         private readonly IMachine machine;
         private Action action;
+        private ulong last;
     }
 }

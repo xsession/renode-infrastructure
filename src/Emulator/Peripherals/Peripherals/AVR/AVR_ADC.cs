@@ -133,6 +133,10 @@ namespace Antmicro.Renode.Peripherals.AVR
                 {
                     adcsra &= unchecked((byte)~0x10);   // ADIF: write 1 to clear
                 }
+                if((value & ~adcsra & 0x80) != 0)
+                {
+                    enabledAt = clock.Now;                      // the prescaler runs from here
+                }
                 adcsra = (byte)((adcsra & 0x50) | (value & 0xAF));
                 if((value & 0x80) == 0)
                 {
@@ -150,11 +154,11 @@ namespace Antmicro.Renode.Peripherals.AVR
                 }
                 break;
             }
-            case 3: adcsrb = value; break;
-            case 4: admux = value; break;
+            case 3: adcsrb = (byte)(internalInputs != null ? value : value & (0x47 | (mux5 ? 1 << mux5Bit | 0x80 : 0))); break;
+            case 4: admux = (byte)(internalInputs != null || mux5 ? value : value & 0xEF); break;
             case 5: didr2 = value; break;
-            case 6: didr0 = value; break;
-            case 7: didr1 = value; break;
+            case 6: didr0 = (byte)(internalInputs != null || mux5 ? value : value & 0x3F); break;
+            case 7: didr1 = (byte)(value & 3); break;
             case 8: muxIndex = value; break;
             case 9: refIndex = value; break;
             default: break;
@@ -177,7 +181,12 @@ namespace Antmicro.Renode.Peripherals.AVR
         {
             var clocks = first ? 25UL : 13UL;
             first = false;
-            clock.Schedule(clocks * Prescale, OnConversionDone);
+            // it begins with the next rising edge of the ADC clock, which starts half a period after ADEN
+            var now = clock.Now;
+            var p = Prescale;
+            var edge = enabledAt + p / 2;
+            edge = now <= edge ? edge : edge + (now - edge + p - 1) / p * p;
+            clock.ScheduleAt(edge + clocks * p + (clocks == 25 ? 3UL : 2UL), OnConversionDone);    // the clocks until ADSC reads 0, measured
         }
 
         private double Reference
@@ -312,5 +321,6 @@ namespace Antmicro.Renode.Peripherals.AVR
         private byte muxIndex, refIndex;
         private byte adcl, adch, adcsra, adcsrb, admux, didr0, didr1, didr2, latchedHigh;
         private bool first, locked;
+        private ulong enabledAt;
     }
 }

@@ -82,7 +82,7 @@ namespace Antmicro.Renode.Peripherals.AVR
                 }
                 break;
             case 4: WriteControl(value); break;
-            case 5: twamr = value; break;
+            case 5: twamr = (byte)(value & 0xFE); break;
             default: break;
             }
             Update();

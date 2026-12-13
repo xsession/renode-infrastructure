@@ -80,16 +80,17 @@ namespace Antmicro.Renode.Peripherals.AVR
             Resolve();
             switch(register)
             {
-            case "EICRA": eicra = value; break;
+            case "EICRA": eicra = (byte)(value & (1 << 2 * Math.Min(4, intPinNames.Length)) - 1); break;
             case "EICRB": eicrb = value; break;
-            case "EIMSK": eimsk = value; break;
+            case "EIMSK": eimsk = (byte)(value & (1 << intPinNames.Length) - 1); break;
             case "EIFR": eifr &= (byte)~value; break;
-            case "PCICR": pcicr = value; break;
+            case "PCICR": pcicr = (byte)(value & (1 << pcintPinNames.Length) - 1); break;
             case "PCIFR": pcifr &= (byte)~value; break;
             default:
                 if(register.StartsWith("PCMSK", StringComparison.Ordinal))
                 {
-                    pcmsk[register[5] - '0'] = value;
+                    var g = register[5] - '0';
+                    pcmsk[g] = (byte)(value & (g < pcintPinNames.Length ? (1 << pcintPinNames[g].Length) - 1 : 0));
                 }
                 break;
             }
