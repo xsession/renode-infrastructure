@@ -15,8 +15,22 @@ namespace Antmicro.Renode.Peripherals.Timers
 {
     public class OMAP_Timer : LimitTimer, IDoubleWordPeripheral, IKnownSize
     {
-        public OMAP_Timer(IMachine machine, ulong frequency) : base(machine.ClockSource, frequency, direction: Direction.Ascending, limit: uint.MaxValue)
+        public OMAP_Timer(IMachine machine, ulong frequency) : base(machine.ClockSource, frequency, direction: Direction.Ascending, limit: uint.MaxValue, eventEnabled: true)
         {
+            IRQ = new GPIO();
+            LimitReached += () =>
+            {
+                if(autoReload)
+                {
+                    Value = reload;                 // it wrapped to 0; counting goes on from TLDR
+                }
+                else
+                {
+                    Enabled = false;
+                }
+                overflow.Value = true;
+                UpdateInterrupt();
+            };
             var registersMap = new Dictionary<long, DoubleWordRegister>
             {
                 {(long)Registers.Tidr, new DoubleWordRegister(this, 0x40000100)
@@ -39,27 +53,33 @@ namespace Antmicro.Renode.Peripherals.Timers
                 },
                 {(long)Registers.Tistatr, new DoubleWordRegister(this)
                     .WithTaggedFlag("MAT_IT_FLAG", 0)
-                    .WithTaggedFlag("OVF_IT_FLAG", 1)
+                    .WithFlag(1, FieldMode.Read | FieldMode.Set, valueProviderCallback: _ => overflow.Value,
+                        writeCallback: (_, value) => { if(value) { overflow.Value = true; } }, name: "OVF_IT_FLAG")
                     .WithTaggedFlag("TCAR_IT_FLAG", 2)
                     .WithReservedBits(3, 29)
+                    .WithWriteCallback((_, __) => UpdateInterrupt())
                 },
                 {(long)Registers.Tistat, new DoubleWordRegister(this)
                     .WithTaggedFlag("MAT_IT_FLAG", 0)
-                    .WithTaggedFlag("OVF_IT_FLAG", 1)
+                    .WithFlag(1, out overflow, FieldMode.Read | FieldMode.WriteOneToClear, name: "OVF_IT_FLAG")
                     .WithTaggedFlag("TCAR_IT_FLAG", 2)
                     .WithReservedBits(3, 29)
+                    .WithWriteCallback((_, __) => UpdateInterrupt())
                 },
                 {(long)Registers.Tisr, new DoubleWordRegister(this)
                     .WithTaggedFlag("MAT_EN_FLAG", 0)
-                    .WithTaggedFlag("OVF_EN_FLAG", 1)
+                    .WithFlag(1, out overflowEnabled, FieldMode.Read | FieldMode.Set, name: "OVF_EN_FLAG")
                     .WithTaggedFlag("TCAR_EN_FLAG", 2)
                     .WithReservedBits(3, 29)
+                    .WithWriteCallback((_, __) => UpdateInterrupt())
                 },
                 {(long)Registers.Tcicr, new DoubleWordRegister(this)
                     .WithTaggedFlag("MAT_EN_FLAG", 0)
-                    .WithTaggedFlag("OVF_EN_FLAG", 1)
+                    .WithFlag(1, valueProviderCallback: _ => overflowEnabled.Value,
+                        writeCallback: (_, value) => { if(value) { overflowEnabled.Value = false; } }, name: "OVF_EN_FLAG")
                     .WithTaggedFlag("TCAR_EN_FLAG", 2)
                     .WithReservedBits(3, 29)
+                    .WithWriteCallback((_, __) => UpdateInterrupt())
                 },
                 {(long)Registers.Twer, new DoubleWordRegister(this)
                     .WithTaggedFlag("MAT_WUP_ENA", 0)
@@ -70,8 +90,8 @@ namespace Antmicro.Renode.Peripherals.Timers
                 {(long)Registers.Tclr, new DoubleWordRegister(this, 0x38)
                     .WithFlag(0, valueProviderCallback: _ => Enabled,
                         writeCallback: (_, value) => Enabled = value, name: "ST")
-                    .WithFlag(1, valueProviderCallback: _ => AutoUpdate,
-                        writeCallback: (_, value) => AutoUpdate = value, name: "AR")
+                    .WithFlag(1, valueProviderCallback: _ => autoReload,
+                        writeCallback: (_, value) => autoReload = value, name: "AR")
                     .WithTag("PTV", 2, 3)
                     .WithTaggedFlag("PRE", 5)
                     .WithTaggedFlag("CE", 6)
@@ -94,10 +114,12 @@ namespace Antmicro.Renode.Peripherals.Timers
                     }, writeCallback: (_, value) => Value = value, name: "TCRR")
                 },
                 {(long)Registers.Tldr, new DoubleWordRegister(this)
-                    .WithTag("LOAD_VALUE", 0, 32)
+                    .WithValueField(0, 32, valueProviderCallback: _ => reload,
+                        writeCallback: (_, value) => reload = (uint)value, name: "LOAD_VALUE")
                 },
                 {(long)Registers.Ttgr, new DoubleWordRegister(this, 0xffffffff)
-                    .WithTag("TTGR_VALUE", 0, 32)
+                    .WithValueField(0, 32, valueProviderCallback: _ => uint.MaxValue,
+                        writeCallback: (_, __) => Value = reload, name: "TTGR_VALUE")
                 },
                 {(long)Registers.Twps, new DoubleWordRegister(this)
                     .WithTaggedFlag("W_PEND_TCLR", 0)
@@ -140,10 +162,25 @@ namespace Antmicro.Renode.Peripherals.Timers
         {
             base.Reset();
             registers.Reset();
+            autoReload = false;
+            reload = 0;
+            IRQ.Unset();
         }
+
+        public GPIO IRQ { get; }
 
         public long Size => 0x100;
 
+        private void UpdateInterrupt()
+        {
+            IRQ.Set(overflow.Value && overflowEnabled.Value);
+        }
+
+        private bool autoReload;
+        private uint reload;
+
+        private readonly IFlagRegisterField overflow;
+        private readonly IFlagRegisterField overflowEnabled;
         private readonly DoubleWordRegisterCollection registers;
 
         private enum Registers : long

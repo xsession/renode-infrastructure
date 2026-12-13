@@ -1,123 +1,37 @@
 //
-// Copyright (c) Antmicro
+// Copyright (c) 2026 embeddyn contributors
 // This file is licensed under the MIT License.
 //
-// Microchip PIC16 (Baseline/Mid-Range) 8-bit MCU emulation core.
-//
-// Architecture notes:
-//   - 14-bit instruction words (mid-range)
-//   - W register (accumulator) + file registers
-//   - 13-bit PC, 8-level hardware stack
-//   - Data memory: General-purpose + SFR registers
-//
 using System;
-using System.Collections.Generic;
 
 using Antmicro.Renode.Core;
-using Antmicro.Renode.Logging;
-using Antmicro.Renode.Utilities.Binding;
-
-using Endianess = ELFSharp.ELF.Endianess;
+using Antmicro.Renode.Exceptions;
 
 namespace Antmicro.Renode.Peripherals.CPU
 {
-    [GPIO(NumberOfInputs = 1)]
-    public partial class PIC16 : TranslationCPU
+    /// <summary>
+    /// Microchip PIC with 12-bit ("baseline": PIC10F2xx, PIC12F5xx, PIC16F5x) or 14-bit instructions ("midrange", and
+    /// "enhanced" for the PIC1xF1xxx). A program word takes two bytes from address 0; PC is a byte address.
+    /// Data address a is at 0x200000 + a; RAM and the core registers are inside the core, everything else is asked
+    /// from the <c>PIC.PIC_DataSpace</c> there, which also decides on interrupts.
+    /// </summary>
+    public class PIC16 : Interp8CPU
     {
-        public PIC16(string cpuType, IMachine machine)
-            : base(cpuType, machine, Endianess.LittleEndian)
+        public override string Architecture => "pic16";
+
+        public PIC16(string cpuType, IMachine machine, string core = "midrange", uint words = 8192)
+            : base(cpuType, machine, ("W", 8), ("PC", 32), ("STATUS", 8), ("FSR0", 16), ("FSR1", 16), ("BSR", 8), ("PCLATH", 8), ("STKPTR", 8))
         {
-        }
-
-        public override string Architecture     => "pic16";
-        public override string GDBArchitecture  => "pic16";
-        public override string[] AllLLVMTriples => new[] { "pic16" };
-        public override string LLVMModel        => "pic16";
-        public override string GetLLVMTriple(uint flags) => AllLLVMTriples[0];
-        public override Endianess DisassemblyHexFormatting => Endianess.LittleEndian;
-
-        public override List<GDBFeatureDescriptor> GDBFeatures =>
-            new List<GDBFeatureDescriptor>();
-
-        public override void OnGPIO(int number, bool value)
-        {
-            switch(number)
+            var variant = Array.IndexOf(new[] { "baseline", "midrange", "enhanced" }, core);
+            if(variant < 0)
             {
-            case 0:
-                base.OnGPIO(number, value);
-                break;
-            default:
-                this.Log(LogLevel.Warning, "PIC16: GPIO index {0} out of range", number);
-                break;
+                throw new ConstructionException($"Unknown core '{core}': use baseline, midrange or enhanced");
             }
+            Core = core;
+            SetOption(0x10001, words);
+            SetOption(0x10000, (uint)variant);
         }
 
-        protected override Interrupt DecodeInterrupt(int number)
-        {
-            switch(number)
-            {
-            case 0:  return Interrupt.Hard;
-            default: throw InvalidInterruptNumberException;
-            }
-        }
-
-        protected override string GetExceptionDescription(ulong exceptionIndex)
-        {
-            return ExceptionDescriptionsMap.TryGetValue(exceptionIndex, out var result)
-                ? result
-                : base.GetExceptionDescription(exceptionIndex);
-        }
-
-        [Export]
-        private int FindBestInterrupt()
-        {
-            return 0;
-        }
-
-        [Export]
-        private void AcknowledgeInterrupt(int interruptNumber)
-        {
-            this.NoisyLog("PIC16: Acknowledged interrupt {0}", interruptNumber);
-        }
-
-        [Export]
-        private void OnCpuHalted()
-        {
-            IsHalted = true;
-        }
-
-        [Export]
-        private void OnCpuPowerDown()
-        {
-            IsHalted = true;
-            this.NoisyLog("PIC16: CPU entered SLEEP");
-        }
-
-        [Export]
-        private void WdtClrwdt()
-        {
-            /* No WDT model in the generic PIC16 core; the tlib CLRWDT
-             * callback is still bound so the shared pic16 backend
-             * never calls an unattached function pointer. */
-        }
-
-#pragma warning disable 649
-        [Import]
-        private readonly Action<uint> TlibSetEntryPoint;
-
-        [Import]
-        private readonly Action TlibClearWfi;
-
-        [Import]
-        private readonly Action TlibSetWfi;
-#pragma warning restore 649
-
-        private readonly Dictionary<ulong, string> ExceptionDescriptionsMap =
-            new Dictionary<ulong, string>
-        {
-            { 0, "Reset" },
-            { 4, "Interrupt" },
-            { 63, "Undefined instruction" },
-        };
+        public string Core { get; }
     }
 }

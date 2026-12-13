@@ -1,116 +1,31 @@
 //
-// Copyright (c) Antmicro
+// Copyright (c) 2026 embeddyn contributors
 // This file is licensed under the MIT License.
 //
-// Microchip PIC18 8-bit MCU emulation core.
-//
-// Architecture notes:
-//   - 16-bit instruction words (some 2-word 32-bit)
-//   - WREG + file registers with BSR banking
-//   - 21-bit PC, 31-level hardware stack
-//   - Data memory: Access bank + banked registers
-//
-using System;
-using System.Collections.Generic;
-
 using Antmicro.Renode.Core;
-using Antmicro.Renode.Logging;
-using Antmicro.Renode.Utilities.Binding;
-
-using Endianess = ELFSharp.ELF.Endianess;
 
 namespace Antmicro.Renode.Peripherals.CPU
 {
-    [GPIO(NumberOfInputs = 1)]
-    public partial class PIC18 : TranslationCPU
+    /// <summary>
+    /// Microchip PIC18 (16-bit instructions, 12-bit data addresses), with the extended instruction set when the program's
+    /// configuration enables it. Program memory is at 0 (byte addresses), data address a at 0xA00000 + a: RAM and the core
+    /// registers are inside the core, everything else is asked from the <c>PIC.PIC_DataSpace</c> there, which also decides
+    /// on interrupts.
+    /// </summary>
+    public class PIC18 : Interp8CPU
     {
-        public PIC18(string cpuType, IMachine machine)
-            : base(cpuType, machine, Endianess.LittleEndian)
+        public override string Architecture => "pic18";
+
+        public PIC18(string cpuType, IMachine machine, uint accessSplit = 0x80)
+            : base(cpuType, machine, ("W", 8), ("PC", 32), ("STATUS", 8), ("BSR", 8), ("FSR0", 16), ("FSR1", 16), ("FSR2", 16),
+                   ("PROD", 16), ("TBLPTR", 32), ("TABLAT", 8), ("STKPTR", 8))
         {
+            SetOption(0x10000, accessSplit);
         }
 
-        public override string Architecture     => "pic18";
-        public override string GDBArchitecture  => "pic18";
-        public override string[] AllLLVMTriples => new[] { "pic18" };
-        public override string LLVMModel        => "pic18";
-        public override string GetLLVMTriple(uint flags) => AllLLVMTriples[0];
-        public override Endianess DisassemblyHexFormatting => Endianess.LittleEndian;
-
-        public override List<GDBFeatureDescriptor> GDBFeatures =>
-            new List<GDBFeatureDescriptor>();
-
-        public override void OnGPIO(int number, bool value)
+        public bool Extended
         {
-            switch(number)
-            {
-            case 0:
-                base.OnGPIO(number, value);
-                break;
-            default:
-                this.Log(LogLevel.Warning, "PIC18: GPIO index {0} out of range", number);
-                break;
-            }
+            set => SetOption(0x10001, value ? 1u : 0u);
         }
-
-        protected override Interrupt DecodeInterrupt(int number)
-        {
-            switch(number)
-            {
-            case 0:  return Interrupt.Hard;
-            default: throw InvalidInterruptNumberException;
-            }
-        }
-
-        protected override string GetExceptionDescription(ulong exceptionIndex)
-        {
-            return ExceptionDescriptionsMap.TryGetValue(exceptionIndex, out var result)
-                ? result
-                : base.GetExceptionDescription(exceptionIndex);
-        }
-
-        [Export]
-        private int FindBestInterrupt()
-        {
-            return 0;
-        }
-
-        [Export]
-        private void AcknowledgeInterrupt(int interruptNumber)
-        {
-            this.NoisyLog("PIC18: Acknowledged interrupt {0}", interruptNumber);
-        }
-
-        [Export]
-        private void OnCpuHalted()
-        {
-            IsHalted = true;
-        }
-
-        [Export]
-        private void OnCpuPowerDown()
-        {
-            IsHalted = true;
-            this.NoisyLog("PIC18: CPU entered SLEEP");
-        }
-
-#pragma warning disable 649
-        [Import]
-        private readonly Action<uint> TlibSetEntryPoint;
-
-        [Import]
-        private readonly Action TlibClearWfi;
-
-        [Import]
-        private readonly Action TlibSetWfi;
-#pragma warning restore 649
-
-        private readonly Dictionary<ulong, string> ExceptionDescriptionsMap =
-            new Dictionary<ulong, string>
-        {
-            { 0, "Reset" },
-            { 8, "High-priority interrupt" },
-            { 24, "Low-priority interrupt" },
-            { 63, "Undefined instruction" },
-        };
     }
 }

@@ -1,108 +1,24 @@
 //
-// Copyright (c) Antmicro
+// Copyright (c) 2026 embeddyn contributors
 // This file is licensed under the MIT License.
 //
-using System;
-using System.Collections.Generic;
-
 using Antmicro.Renode.Core;
-using Antmicro.Renode.Logging;
-using Antmicro.Renode.Utilities.Binding;
-
-using Endianess = ELFSharp.ELF.Endianess;
 
 namespace Antmicro.Renode.Peripherals.CPU
 {
-    [GPIO(NumberOfInputs = 1)]
-    public partial class STM8 : TranslationCPU
+    /// <summary>
+    /// The STM8 core, with all of its memory on the system bus. Writes of a program to EEPROM, option bytes and flash go to
+    /// 0x800000 + address, where <c>STM8.STM8_Flash</c> carries them out.
+    /// </summary>
+    public class STM8 : Interp8CPU
     {
-        public STM8(string cpuType, IMachine machine)
-            : base(cpuType, machine, Endianess.LittleEndian)
+        public STM8(string cpuType, IMachine machine, uint ramSize = 0x400)
+            : base(cpuType, machine, ("PC", 24), ("A", 8), ("X", 16), ("Y", 16), ("SP", 16), ("CC", 8))
         {
+            SetOption(0, ramSize);
+            SetOption(1, ramSize - 1);
         }
 
-        public override string Architecture     => "stm8";
-        public override string GDBArchitecture  => "stm8";
-        public override string[] AllLLVMTriples => new[] { "stm8" };
-        public override string LLVMModel        => "stm8";
-        public override string GetLLVMTriple(uint flags) => AllLLVMTriples[0];
-        public override Endianess DisassemblyHexFormatting => Endianess.LittleEndian;
-
-        public override List<GDBFeatureDescriptor> GDBFeatures =>
-            new List<GDBFeatureDescriptor>();
-
-        public override void OnGPIO(int number, bool value)
-        {
-            switch(number)
-            {
-            case 0:
-                base.OnGPIO(number, value);
-                break;
-            default:
-                this.Log(LogLevel.Warning, "STM8: GPIO index {0} out of range", number);
-                break;
-            }
-        }
-
-        protected override Interrupt DecodeInterrupt(int number)
-        {
-            switch(number)
-            {
-            case 0:  return Interrupt.Hard;
-            default: throw InvalidInterruptNumberException;
-            }
-        }
-
-        protected override string GetExceptionDescription(ulong exceptionIndex)
-        {
-            return ExceptionDescriptionsMap.TryGetValue(exceptionIndex, out var result)
-                ? result
-                : base.GetExceptionDescription(exceptionIndex);
-        }
-
-        [Export]
-        private int FindBestInterrupt()
-        {
-            return 0;
-        }
-
-        [Export]
-        private void AcknowledgeInterrupt(int interruptNumber)
-        {
-            this.NoisyLog("STM8: Acknowledged interrupt {0}", interruptNumber);
-        }
-
-        [Export]
-        private void OnCpuHalted()
-        {
-            IsHalted = true;
-        }
-
-        [Export]
-        private void OnCpuPowerDown()
-        {
-            IsHalted = true;
-            this.NoisyLog("STM8: CPU entered HALT");
-        }
-
-#pragma warning disable 649
-        [Import]
-        private readonly Action<uint> TlibSetEntryPoint;
-
-        [Import]
-        private readonly Action TlibClearWfi;
-
-        [Import]
-        private readonly Action TlibSetWfi;
-#pragma warning restore 649
-
-        private readonly Dictionary<ulong, string> ExceptionDescriptionsMap =
-            new Dictionary<ulong, string>
-        {
-            { 0, "RESET" },
-            { 1, "TRAP" },
-            { 2, "NMI/TLI" },
-            { 63, "Undefined instruction" },
-        };
+        public override string Architecture => "stm8";
     }
 }

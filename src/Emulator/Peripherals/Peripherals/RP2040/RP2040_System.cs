@@ -141,8 +141,9 @@ namespace Antmicro.Renode.Peripherals.RP2040
     /// </summary>
     public class RP2040_Resets : RP2040_Peripheral
     {
-        public RP2040_Resets(IMachine machine) : base(machine)
+        public RP2040_Resets(IMachine machine, uint blocks = 0x01FFFFFF) : base(machine)
         {
+            All = blocks;
             Reset();
         }
 
@@ -191,7 +192,7 @@ namespace Antmicro.Renode.Peripherals.RP2040
         public bool InReset(int bit) => (reset & (1u << bit)) != 0;
 
         private uint reset, wdsel;
-        private const uint All = 0x01FFFFFF;
+        private readonly uint All;           // one bit per block: 25 on the RP2040, 29 on the RP2350
     }
 
     /// <summary>
@@ -690,8 +691,9 @@ namespace Antmicro.Renode.Peripherals.RP2040
     /// </summary>
     public class RP2040_Timer : RP2040_Peripheral, INumberedGPIOOutput
     {
-        public RP2040_Timer(IMachine machine, int resetBit = 21) : base(machine, resetBit)
+        public RP2040_Timer(IMachine machine, int resetBit = 21, bool rp2350 = false) : base(machine, resetBit)
         {
+            this.rp2350 = rp2350;
             counter = new LimitTimer(machine.ClockSource, 1000000, this, "us", limit: ulong.MaxValue, direction: Direction.Ascending,
                 enabled: true, workMode: WorkMode.Periodic, eventEnabled: false);
             var d = new Dictionary<int, IGPIO>();
@@ -727,9 +729,19 @@ namespace Antmicro.Renode.Peripherals.RP2040
             Update();
         }
 
+        /// <summary>The RP2350 has LOCKED and SOURCE at 0x34 and 0x38, with the interrupt registers after them.</summary>
+        private long Layout(long offset)
+        {
+            if(!rp2350 || offset < 0x34)
+            {
+                return offset;
+            }
+            return offset < 0x3C ? -1 : offset - 8;
+        }
+
         protected override uint Read(long offset)
         {
-            switch(offset)
+            switch(Layout(offset))
             {
             case 0x08: return latchHigh;
             case 0x0C:
@@ -754,7 +766,7 @@ namespace Antmicro.Renode.Peripherals.RP2040
 
         protected override void Write(long offset, uint value, uint mask)
         {
-            switch(offset)
+            switch(Layout(offset))
             {
             case 0x00:
                 counter.Value = (ulong)Merge(0, value, mask) << 32 | lowWrite;
@@ -791,6 +803,8 @@ namespace Antmicro.Renode.Peripherals.RP2040
             case 0x3C: intf = Merge(intf, value, mask) & 0xF; Update(); break;
             }
         }
+
+        private readonly bool rp2350;
 
         private void Arm(int n)
         {

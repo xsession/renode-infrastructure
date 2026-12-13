@@ -14,12 +14,16 @@ using Antmicro.Renode.Peripherals.Bus;
 
 namespace Antmicro.Renode.Peripherals.UART
 {
+    // eUSCI_A of the FRxx and, with `usci`, the USCI_A of the F5xx/F6xx, whose interrupt registers are two bytes at 0x1C.
+    [AllowedTranslations(AllowedTranslation.ByteToWord)]
     public class MSP430_eUSCI : IUART, IWordPeripheral, IProvidesRegisterCollection<WordRegisterCollection>, IKnownSize
     {
-        public MSP430_eUSCI()
+        public MSP430_eUSCI(bool usci = false)
         {
+            this.usci = usci;
             RegistersCollection = new WordRegisterCollection(this);
             DefineRegisters();
+            Reset();
         }
 
         public void Reset()
@@ -110,11 +114,8 @@ namespace Antmicro.Renode.Peripherals.UART
                     {
                         var returnValue = rxQueue.TryDequeue(out var character) ? (byte)character : (byte)0;
 
-                        if(rxQueue.Count > 0)
-                        {
-                            interruptReceivePending.Value = true;
-                            UpdateInterrupts();
-                        }
+                        interruptReceivePending.Value = rxQueue.Count > 0;
+                        UpdateInterrupts();
 
                         return returnValue;
                     })
@@ -136,6 +137,47 @@ namespace Antmicro.Renode.Peripherals.UART
                     })
             ;
 
+            if(usci)
+            {
+                RegistersCollection.DefineRegister(0x1C, 0x0200)
+                    .WithFlag(0, out interruptReceiveEnabled, name: "UCRXIE")
+                    .WithFlag(1, out interruptTransmitEnabled, name: "UCTXIE")
+                    .WithReservedBits(2, 6)
+                    .WithFlag(8, out interruptReceivePending, name: "UCRXIFG")
+                    .WithFlag(9, out interruptTransmitPending, name: "UCTXIFG")
+                    .WithReservedBits(10, 6)
+                    .WithWriteCallback((_, __) => UpdateInterrupts())
+                ;
+            }
+            else
+            {
+                DefineInterruptRegisters();
+            }
+
+            Registers.InterruptVector.Define(this)
+                .WithValueField(0, 16, FieldMode.Read, name: "UCIVx",
+                    valueProviderCallback: _ =>
+                    {
+                        // the highest enabled one; reading clears it
+                        if(interruptReceivePending.Value && interruptReceiveEnabled.Value)
+                        {
+                            interruptReceivePending.Value = false;
+                            UpdateInterrupts();
+                            return 0x2;
+                        }
+                        if(interruptTransmitPending.Value && interruptTransmitEnabled.Value)
+                        {
+                            interruptTransmitPending.Value = false;
+                            UpdateInterrupts();
+                            return 0x4;
+                        }
+                        return 0x00;
+                    })
+            ;
+        }
+
+        private void DefineInterruptRegisters()
+        {
             Registers.InterruptEnable.Define(this)
                 .WithFlag(0, out interruptReceiveEnabled, name: "UCRXIE")
                 .WithFlag(1, out interruptTransmitEnabled, name: "UCTXIE")
@@ -145,29 +187,13 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithWriteCallback((_, __) => UpdateInterrupts())
             ;
 
-            Registers.InterruptFlag.Define(this)
+            Registers.InterruptFlag.Define(this, 0x0002)
                 .WithFlag(0, out interruptReceivePending, name: "UCRXIFG")
                 .WithFlag(1, out interruptTransmitPending, name: "UCTXIFG")
                 .WithTaggedFlag("UCSTTIFG", 2)
                 .WithTaggedFlag("UCTXCPTIFG", 3)
                 .WithReservedBits(4, 12)
                 .WithWriteCallback((_, __) => UpdateInterrupts())
-            ;
-
-            Registers.InterruptVector.Define(this)
-                .WithValueField(0, 16, FieldMode.Read, name: "UCIVx",
-                    valueProviderCallback: _ =>
-                    {
-                        if(interruptReceivePending.Value)
-                        {
-                            return 0x2;
-                        }
-                        else if(interruptTransmitPending.Value)
-                        {
-                            return 0x4;
-                        }
-                        return 0x00;
-                    })
             ;
         }
 
@@ -179,6 +205,7 @@ namespace Antmicro.Renode.Peripherals.UART
 
         private IFlagRegisterField loopbackEnabled;
 
+        private readonly bool usci;
         private readonly Queue<byte> rxQueue = new Queue<byte>();
 
         private enum Registers
