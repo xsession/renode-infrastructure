@@ -183,7 +183,7 @@ namespace Antmicro.Renode.Peripherals.AVR
             OnGPIO(pin + 8, false);
         }
 
-        public bool GetPinLevel(int pin)
+        public virtual bool GetPinLevel(int pin)
         {
             return (Levels() & (1 << pin)) != 0;
         }
@@ -220,6 +220,9 @@ namespace Antmicro.Renode.Peripherals.AVR
             Update();
         }
 
+        /// <summary>What drives the pin from outside: true high, false low, null nothing.</summary>
+        protected bool? External(int pin) => external[pin];
+
         protected byte Mask(byte value) => (byte)(value & ((1 << width) - 1));
 
         protected virtual bool PullUp(int i) => pullUpRegister
@@ -227,7 +230,7 @@ namespace Antmicro.Renode.Peripherals.AVR
             : !pullUpsDisabled && (ddr & (1 << i)) == 0 && (port & (1 << i)) != 0;
 
         // what the MCU drives: 1 = high, 0 = low, null = not driving
-        private bool? Drive(int i)
+        protected virtual bool? Drive(int i)
         {
             if((ddr & (1 << i)) == 0)
             {
@@ -240,7 +243,7 @@ namespace Antmicro.Renode.Peripherals.AVR
             return (port & (1 << i)) != 0;
         }
 
-        protected byte Levels()
+        protected virtual byte Levels()
         {
             var v = 0;
             for(var i = 0; i < width; i++)
@@ -319,8 +322,8 @@ namespace Antmicro.Renode.Peripherals.AVR
         protected readonly IMachine machine;
         protected readonly int width;
         private readonly bool?[] external = new bool?[8];
-        private readonly bool[] overrideEnabled = new bool[8];
-        private readonly bool[] overrideLevel = new bool[8];
+        protected readonly bool[] overrideEnabled = new bool[8];
+        protected readonly bool[] overrideLevel = new bool[8];
         private readonly List<(object, bool)>[] overrideClaims = Enumerable.Range(0, 8).Select(_ => new List<(object, bool)>()).ToArray();
         private readonly bool pullUpRegister;
         protected byte ddr, port;

@@ -41,7 +41,6 @@ using System.Drawing;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
-using Antmicro.Renode.Peripherals.PIC12;
 using Antmicro.Renode.Time;
 
 using Antmicro.Renode.Peripherals.Bus;
@@ -107,7 +106,7 @@ namespace Antmicro.Renode.Peripherals.CPU
         private readonly PIC12 cpu;
         private readonly IMachine machine;
 
-        private PIC12_DataSpace dataSpace;
+        private PIC.PIC_DataSpace dataSpace;
         private IManagedThread detailThread;
         private IManagedThread coarseThread;
         private double startUs;
@@ -136,10 +135,10 @@ namespace Antmicro.Renode.Peripherals.CPU
         {
             if(dataSpace == null)
             {
-                dataSpace = machine.GetPeripheralsOfType<PIC12_DataSpace>().FirstOrDefault();
+                dataSpace = machine.GetPeripheralsOfType<PIC.PIC_DataSpace>().FirstOrDefault();
                 if(dataSpace == null)
                 {
-                    cpu.Log(LogLevel.Error, "Pic12Trace: no PIC12_DataSpace device found on the machine");
+                    cpu.Log(LogLevel.Error, "Pic12Trace: no PIC_DataSpace device found on the machine");
                 }
             }
         }
@@ -150,11 +149,11 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
                 TUs = t,
                 PC = (uint)cpu.PC,
-                W = (uint)cpu.GetRegister((int)PIC16Registers.W),
+                W = (uint)cpu.GetRegister(0),
                 GPIO = dataSpace != null ? dataSpace.ReadByte(0x05) : (byte)0,
                 GPR0x08 = dataSpace != null ? dataSpace.ReadByte(0x08) : (byte)0,
                 PCON = dataSpace != null ? dataSpace.ReadByte(0x8E) : (byte)0,
-                WdtAgeMs = (uint)cpu.WdtAgeMs,
+                WdtAgeMs = (uint)((dataSpace?.WatchdogAge ?? 0) / 1000),
             };
         }
 
@@ -176,17 +175,9 @@ namespace Antmicro.Renode.Peripherals.CPU
                 Number = Resets.Count + 1,
                 TUs = t,
                 PC = (uint)cpu.PC,
-                W = (uint)cpu.GetRegister((int)PIC16Registers.W),
+                W = (uint)cpu.GetRegister(0),
                 PCON = dataSpace != null ? dataSpace.ReadByte(0x8E) : (byte)0,
             });
-        }
-
-        // Ask the data space to model the next machine reset as a WDT
-        // reset (RAM retained, PCON = 0xF8) instead of a POR clear.
-        public void PrepareWdtReset()
-        {
-            ResolveDataSpace();
-            dataSpace?.MarkWdtResetComing();
         }
 
         public void Start(uint detailWindowUs = 2000, uint detailSampleUs = 1, uint coarseSampleUs = 20)
@@ -624,7 +615,7 @@ namespace Antmicro.Renode.Peripherals.CPU
             var cGreen = System.Drawing.Color.FromArgb(0x3F, 0xB9, 0x50);
             var cPurple = System.Drawing.Color.FromArgb(0xA3, 0x71, 0xF7);
 
-            g.DrawString("FW-22-43-00 on PIC12F629 — simulation: periodic signals & statistics over time (Renode)",
+            g.DrawString(cpu.Model.ToUpperInvariant() + " simulation: periodic signals & statistics over time (Renode)",
                          fTitle, System.Drawing.Brushes.Black, 40, 15);
             g.DrawString(string.Format("cycle-accurate tlib core · WDT {0:F1} ms period · simulated {1:F2} s virtual ({2} WDT resets)",
                                        stats.WdtPeriodUs / 1000.0, stats.WindowUs / 1e6, stats.WdtResets),

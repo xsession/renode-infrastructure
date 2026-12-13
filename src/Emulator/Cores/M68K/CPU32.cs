@@ -14,7 +14,8 @@ using Endianess = ELFSharp.ELF.Endianess;
 namespace Antmicro.Renode.Peripherals.CPU
 {
     /// <summary>
-    /// Motorola CPU32 core of the 68300 microcontrollers (MC68331, MC68332, MC68336, MC68340...; cpuType "cpu32").
+    /// Motorola CPU32 core of the 68300 microcontrollers (MC68331, MC68332, MC68336, MC68340...; cpuType "cpu32"), and with a
+    /// cpuType "mcf..." a ColdFire V2 with ISA_A, MAC and hardware divide (MCF5206e).
     /// Instructions run in the cpu32_core interpreter (tlib architecture "m68k", big-endian), written from the CPU32
     /// Reference Manual: the 68020 user instruction set without bit fields, CAS, CALLM/RTM, PACK/UNPK, coprocessors and
     /// memory indirect addressing, plus TBLS/TBLU/TBLSN/TBLUN and LPSTOP.
@@ -90,6 +91,15 @@ namespace Antmicro.Renode.Peripherals.CPU
             var vector = InterruptAcknowledge?.Invoke(level) ?? -1;
             this.Log(LogLevel.Noisy, "Interrupt level {0} acknowledged, vector {1}", level, vector);
             return vector;
+        }
+
+        /// <summary>A ColdFire's MOVEC wrote a control register: number, value.</summary>
+        public event Action<uint, uint> ControlRegisterWritten;
+
+        [Export]
+        private void OnControlRegister(uint register, uint value)
+        {
+            ControlRegisterWritten?.Invoke(register, value);
         }
 
         [Export]
