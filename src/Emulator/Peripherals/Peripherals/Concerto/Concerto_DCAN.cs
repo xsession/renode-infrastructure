@@ -73,9 +73,9 @@ namespace Antmicro.Renode.Peripherals.Concerto
 
         public void OnFrameReceived(CANMessageFrame frame)
         {
-            if(Init || ((ctl & (1u << 7)) != 0 && (test & (1u << 4)) != 0))
+            if(Init || ((ctl & (1u << 7)) != 0 && (test & 0x110) != 0))
             {
-                return;     // initialisation, or loopback mode: frames from the bus are ignored
+                return;     // initialisation, or loopback mode: internal or external: frames from the bus are ignored
             }
             Receive(frame);
         }
@@ -304,7 +304,7 @@ namespace Antmicro.Renode.Peripherals.Concerto
                         statusInt = true;
                     }
                     this.Log(LogLevel.Noisy, "sent {0}", frame);
-                    var loop = (ctl & (1u << 7)) != 0 && (test & (1u << 4)) != 0;
+                    var loop = (ctl & (1u << 7)) != 0 && (test & 0x110) != 0;
                     var silent = (ctl & (1u << 7)) != 0 && (test & (1u << 3)) != 0;
                     if(!silent)
                     {

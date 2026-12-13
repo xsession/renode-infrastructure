@@ -57,15 +57,23 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// MVECTn to MSTOP. A task runs to completion at once (memory effects are immediate); MIRUN stays
     /// set for its cycle count (one cycle per instruction) at SYSCLKOUT, then the end-of-task
     /// interrupt (INT1-8 to PIE 11.1-11.8) fires and the next pending task starts.
-    /// LVF/LUF pulse when the flag rises. Not modelled: MMEMCFG access restrictions, the IACK
-    /// trigger, debug halts (MDEBUGSTOP is a no-op), exact cycle counts and bus stalls.
+    /// LVF/LUF pulse when the flag rises. The CPU's IACK #mask starts tasks while MCTL.IACKE is set.
+    /// Not modelled: MMEMCFG access restrictions, debug halts (MDEBUGSTOP is a no-op), exact cycle counts and bus stalls.
+    ///
+    /// <c>type2</c> selects the CLA of the F28004x (0x80 words): the program space is the whole low 64K words
+    /// (MVECTn and MPC are 16-bit absolute addresses), tasks are triggered by inputs 32-39 (task 1-8, from the CLA trigger
+    /// selection of the crossbar), SOFTINTEN/SOFTINTFRC let a task raise its interrupt itself, and task 8 can be a
+    /// background task (MVECTBGRND, MCTLBGRND, MSTSBGRND): it runs in slices of 200 instructions, the other tasks preempt it
+    /// between slices unless it set BGINTM. The parity signature counters (MPSA) are stored only.
     /// MEINVF32/MEISQRTF32 give the correctly rounded value instead of the 8-bit estimate.
     /// </summary>
     public class C2000_CLA : C2000_Peripheral, IGPIOReceiver
     {
-        public C2000_CLA(IMachine machine, long programBase = 0x9000) : base(machine, 0x40)
+        public C2000_CLA(IMachine machine, long programBase = 0x9000, bool type2 = false) : base(machine, type2 ? 0x80 : 0x40)
         {
-            this.programBase = (uint)programBase;
+            this.programBase = type2 ? 0 : (uint)programBase;
+            this.type2 = type2;
+            pcMask = type2 ? 0xFFFFu : 0xFFFu;
             INT1 = new GPIO();
             INT2 = new GPIO();
             INT3 = new GPIO();
@@ -105,6 +113,9 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             mar0 = mar1 = 0;
             mstf = 0;
             mpc = 0;
+            Array.Clear(extra, 0, extra.Length);
+            bgRunning = false;
+            bgContext = null;
             busy = false;
             generation++;
         }
@@ -113,6 +124,24 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         {
             if(!value)
             {
+                return;
+            }
+            if(type2)
+            {
+                if(number >= 32 && number < 40)
+                {
+                    var task = number - 32;
+                    if(task == 7 && Bit(extra[Bgctl], 15))
+                    {
+                        if(Bit(extra[Bgctl], 1))
+                        {
+                            StartBackground();
+                        }
+                        return;
+                    }
+                    Flag(task);
+                    TryStart();
+                }
                 return;
             }
             for(var t = 0; t < 8; t++)
@@ -162,6 +191,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                     var r = mr[(word - 0x30) >> 2];
                     return (word & 1) == 0 ? (ushort)r : (ushort)(r >> 16);
                 }
+                if(type2)
+                {
+                    return word == 0x1D ? (ushort)((bgRunning ? 1 : 0) | (extra[0x1D] & 6)) : extra[word];
+                }
                 return 0;
             }
         }
@@ -172,7 +205,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             {
                 if(Eallow)
                 {
-                    mvect[word] = (ushort)(value & 0xFFF);
+                    mvect[word] = (ushort)(value & pcMask);
                 }
                 return;
             }
@@ -192,6 +225,8 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 {
                     // soft reset: stop, clear MIRUN and MIER
                     busy = false;
+                    bgRunning = false;
+                    bgContext = null;
                     mirun = 0;
                     mier = 0;
                     generation++;
@@ -216,7 +251,122 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             case 0x23: if(Eallow) { mifr &= (ushort)~value; } break;
             case 0x24: if(Eallow) { miovf &= (ushort)~value; } break;
             case 0x25: if(Eallow) { mier = (ushort)(value & 0xFF); TryStart(); } break;
+            default:
+                if(type2 && Eallow)
+                {
+                    WriteType2(word, value);
+                }
+                break;
             }
+        }
+
+        private void WriteType2(int word, ushort value)
+        {
+            switch(word)
+            {
+            case 0x1D:
+                extra[0x1D] &= (ushort)~(value & 4);
+                break;
+            case Bgctl:
+                extra[Bgctl] = (ushort)(value & 0x8002);
+                if(Bit(value, 0) && Bit(value, 15))
+                {
+                    StartBackground();
+                }
+                break;
+            case 0x1F: case 0xC0: case 0xC2: case 0xC3: case 0xC4: case 0xC5:
+                extra[word] = value;
+                break;
+            case 0xE0:
+                extra[word] = (ushort)(value & 0xFF);
+                break;
+            case 0xE2:
+                for(var t = 0; t < 8; t++)
+                {
+                    if(Bit(value, t) && Bit(extra[0xE0], t))
+                    {
+                        taskIrq[t].Blink();
+                    }
+                }
+                break;
+            }
+        }
+
+        private void StartBackground()
+        {
+            if(bgRunning)
+            {
+                extra[0x1D] |= 4;       // BGOVF
+                return;
+            }
+            bgRunning = true;
+            extra[0x1D] &= 4;
+            extra[0x80] = extra[0x1F];
+            bgContext = null;
+            bgDue = true;
+            if(!busy)
+            {
+                RunBackground();
+            }
+        }
+
+        /// <summary>One slice of the background task; the next one follows after its cycles.</summary>
+        private void RunBackground()
+        {
+            if(!bgRunning || busy || !bgDue)
+            {
+                return;
+            }
+            bgDue = false;
+            if(bgContext == null)
+            {
+                Enter(extra[0x1F]);
+            }
+            else
+            {
+                bgContext.Restore(this);
+            }
+            backgroundActive = true;
+            var before = runIndex;
+            var stopped = Run(runIndex + BackgroundSlice);
+            backgroundActive = false;
+            var cycles = runIndex - before;
+            bgContext = new Context(this);
+            var gen = generation;
+            machine.ScheduleAction(TimeInterval.FromSeconds(Math.Max(1, cycles) / (double)Math.Max(1UL, SysClk)), _ =>
+            {
+                if(gen != generation)
+                {
+                    return;
+                }
+                if(stopped)
+                {
+                    bgRunning = false;
+                    bgContext = null;
+                    extra[0x1D] &= 4;
+                    taskIrq[7].Blink();
+                    return;
+                }
+                bgDue = true;
+                TryStart();
+                RunBackground();
+            });
+        }
+
+        private void Acknowledge(int value)
+        {
+            if(!Bit(mctl, 2))
+            {
+                return;
+            }
+            for(var t = 0; t < 8; t++)
+            {
+                if(Bit((uint)value, t))
+                {
+                    Flag(t);
+                }
+            }
+            TryStart();
         }
 
         private void Flag(int t)
@@ -230,7 +380,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         private void TryStart()
         {
-            if(busy)
+            if(busy || backgroundActive || (bgRunning && Bit(extra[0x1D], 1)))
             {
                 return;
             }
@@ -257,8 +407,12 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 }
                 busy = false;
                 mirun = 0;
-                taskIrq[t].Blink();
+                if(!type2 || !Bit(extra[0xE0], t))
+                {
+                    taskIrq[t].Blink();
+                }
                 TryStart();
+                RunBackground();
             });
         }
 
@@ -266,65 +420,130 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         private ulong RunTask(int task)
         {
-            mpc = mvect[task];
+            Enter(mvect[task]);
+            if(!Run(MaxTaskInstructions))
+            {
+                this.Log(LogLevel.Error, "task {0}: no MSTOP after {1} instructions (MPC 0x{2:X3})", task + 1, runIndex, mpc);
+                LastTaskInstructions = 0;
+            }
+            else
+            {
+                LastTaskInstructions = (ulong)runIndex;
+            }
+            CommitWrites(int.MaxValue);
+            return (ulong)runIndex + 4;     // a few cycles to fetch the vector and fill the pipeline
+        }
+
+        private void Enter(ushort address)
+        {
+            mpc = address;
             pendingWrites.Clear();
             marPending = -1;
-            var startFlags = mstf;
             for(var i = 0; i < hist.Length; i++)
             {
-                hist[i] = startFlags;
+                hist[i] = mstf;
             }
-            var index = 0;
-            var delay = -1;
-            ushort target = 0;
+            runIndex = 0;
+            branchDelay = -1;
+            branchTarget = 0;
+        }
+
+        /// <summary>Run until MSTOP (true) or instruction number <paramref name="limit"/> of this task.</summary>
+        private bool Run(int limit)
+        {
             var oldFlags = mstf;
-            while(true)
+            while(runIndex < limit)
             {
-                if(index >= MaxTaskInstructions)
-                {
-                    this.Log(LogLevel.Error, "task {0}: no MSTOP after {1} instructions (MPC 0x{2:X3})", task + 1, index, mpc);
-                    LastTaskInstructions = 0;
-                    break;
-                }
-                CommitWrites(index);
+                CommitWrites(runIndex);
                 var pc = mpc;
                 var w = Fetch(pc);
                 if(!Decode(w, out var e))
                 {
-                    this.Log(LogLevel.Warning, "task {0}: illegal instruction 0x{1:X8} at MPC 0x{2:X3}", task + 1, w, pc);
-                    LastTaskInstructions = (ulong)index;
-                    break;
+                    this.Log(LogLevel.Warning, "illegal instruction 0x{0:X8} at MPC 0x{1:X3}", w, pc);
+                    CommitWrites(int.MaxValue);
+                    return true;
                 }
-                ResolveMar(index, w, e);
-                curIndex = index;
-                var flow = Execute(w, e, pc, index, out var dest);
-                hist[index & 7] = mstf;
+                ResolveMar(runIndex, w, e);
+                curIndex = runIndex;
+                var flow = Execute(w, e, pc, runIndex, out var dest);
+                hist[runIndex & 7] = mstf;
                 RaiseFlagInterrupts(ref oldFlags);
-                index++;
+                runIndex++;
                 if(flow == Flow.Stop)
                 {
-                    LastTaskInstructions = (ulong)index;
-                    break;
+                    CommitWrites(int.MaxValue);
+                    return true;
                 }
-                var next = (ushort)((pc + 2) & 0xFFF);
+                var next = (ushort)((pc + 2) & pcMask);
                 if(flow == Flow.Branch)
                 {
-                    delay = 3;
-                    target = dest;
+                    branchDelay = 3;
+                    branchTarget = dest;
                 }
-                else if(delay > 0)
+                else if(branchDelay > 0)
                 {
-                    delay--;
-                    if(delay == 0)
+                    branchDelay--;
+                    if(branchDelay == 0)
                     {
-                        next = target;
-                        delay = -1;
+                        next = branchTarget;
+                        branchDelay = -1;
                     }
                 }
                 mpc = next;
             }
-            CommitWrites(int.MaxValue);
-            return (ulong)index + 4;     // a few cycles to fetch the vector and fill the pipeline
+            return false;
+        }
+
+        /// <summary>Execution state of the preempted background task.</summary>
+        private class Context
+        {
+            public Context(C2000_CLA c)
+            {
+                // instruction numbers stay small in an endless task
+                var shift = c.runIndex > 1 << 24 ? c.runIndex & ~7 : 0;
+                mpc = c.mpc;
+                mar0 = c.mar0;
+                mar1 = c.mar1;
+                mstf = c.mstf;
+                mr = (uint[])c.mr.Clone();
+                hist = (uint[])c.hist.Clone();
+                index = c.runIndex - shift;
+                delay = c.branchDelay;
+                target = c.branchTarget;
+                marPending = c.marPending;
+                marIndex = c.marPendingIndex - shift;
+                marValue = c.marPendingValue;
+                foreach(var w in c.pendingWrites)
+                {
+                    var copy = w;
+                    copy.Due -= shift;
+                    writes.Add(copy);
+                }
+            }
+
+            public void Restore(C2000_CLA c)
+            {
+                c.mpc = mpc;
+                c.mar0 = mar0;
+                c.mar1 = mar1;
+                c.mstf = mstf;
+                Array.Copy(mr, c.mr, 4);
+                Array.Copy(hist, c.hist, hist.Length);
+                c.runIndex = index;
+                c.branchDelay = delay;
+                c.branchTarget = target;
+                c.marPending = marPending;
+                c.marPendingIndex = marIndex;
+                c.marPendingValue = marValue;
+                c.pendingWrites.Clear();
+                c.pendingWrites.AddRange(writes);
+            }
+
+            private readonly ushort mpc, mar0, mar1, target, marValue;
+            private readonly uint mstf;
+            private readonly uint[] mr, hist;
+            private readonly int index, delay, marPending, marIndex;
+            private readonly List<PendingWrite> writes = new List<PendingWrite>();
         }
 
         private enum Flow
@@ -336,7 +555,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         private uint Fetch(ushort pc)
         {
-            var addr = 2UL * (programBase + (pc & 0xFFEu));
+            var addr = 2UL * (programBase + (pc & pcMask & ~1u));
             return machine.SystemBus.ReadDoubleWord(addr);
         }
 
@@ -470,7 +689,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             case ClaOp.MOV16_ST: Write16(Address(w, e, false), (ushort)mr[a]); return Flow.Next;
             case ClaOp.MAR_LD: LoadMar(x, Read16(Address(w, e, false)), index); return Flow.Next;
             case ClaOp.MAR_ST: Write16(Address(w, e, false), x == 0 ? mar0 : mar1); return Flow.Next;
-            case ClaOp.MSTF_LD: mstf = Read32(Address(w, e, true)) & 0x00FFFA4F; return Flow.Next;
+            case ClaOp.MSTF_LD: mstf = Read32(Address(w, e, true)) & (0xA4Fu | pcMask << 12); return Flow.Next;
             case ClaOp.MSTF_ST: Write32(Address(w, e, true), mstf); return Flow.Next;
             case ClaOp.MPYF_I: mr[a] = Arith('*', (uint)imm << 16, mr[b]); return Flow.Next;
             case ClaOp.ADDF_I: mr[a] = Arith('+', (uint)imm << 16, mr[b]); return Flow.Next;
@@ -483,23 +702,23 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             case ClaOp.BCNDD:
                 if(Cond(n, FlagsForBranch(index)))
                 {
-                    dest = (ushort)((pc + imm) & 0xFFF);
+                    dest = (ushort)((pc + imm) & pcMask);
                     return Flow.Branch;
                 }
                 return Flow.Next;
             case ClaOp.CCNDD:
                 if(Cond(n, FlagsForBranch(index)))
                 {
-                    var ret = (uint)((pc + 8) & 0xFFF);
-                    mstf = (mstf & ~0x00FFF000u) | (ret << 12);
-                    dest = (ushort)((pc + imm) & 0xFFF);
+                    var ret = (uint)((pc + 8) & pcMask);
+                    mstf = (mstf & ~(pcMask << 12)) | (ret << 12);
+                    dest = (ushort)((pc + imm) & pcMask);
                     return Flow.Branch;
                 }
                 return Flow.Next;
             case ClaOp.RCNDD:
                 if(Cond(n, FlagsForBranch(index)))
                 {
-                    dest = (ushort)((mstf >> 12) & 0xFFF);
+                    dest = (ushort)((mstf >> 12) & pcMask);
                     return Flow.Branch;
                 }
                 return Flow.Next;
@@ -640,7 +859,11 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             case ClaOp.MARI: LoadMar(x, imm, index); return Flow.Next;
             case ClaOp.MAR_RI: LoadMar(x, (ushort)(mr[a] + imm), index); return Flow.Next;
             default:
-                return Flow.Next;   // MNOP, MDEBUGSTOP, MSETC/MCLRC BGINTM
+                if(type2 && backgroundActive && (w == 0x7F500000 || w == 0x7F700000))
+                {
+                    extra[0x1D] = (ushort)((extra[0x1D] & ~2) | (w == 0x7F500000 ? 2 : 0));     // MSETC, MCLRC BGINTM
+                }
+                return Flow.Next;   // MNOP, MDEBUGSTOP
             }
         }
 
@@ -715,13 +938,24 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             marPending = -1;
         }
 
+        /// <summary>CLA-only registers: 0xC80-0xCFF of the type 2 CLA's data space (the PIE for the CPU).</summary>
+        private bool Own(ushort addr) => type2 && addr >= 0xC80 && addr < 0xD00;
+
         private uint Read32(ushort addr)
         {
+            if(Own(addr))
+            {
+                return extra[(addr & 0xFE)] | ((uint)extra[(addr & 0xFE) + 1] << 16);
+            }
             return machine.SystemBus.ReadDoubleWord(2UL * (addr & 0xFFFEu));
         }
 
         private ushort Read16(ushort addr)
         {
+            if(Own(addr))
+            {
+                return extra[addr & 0xFF];
+            }
             return machine.SystemBus.ReadWord(2UL * addr);
         }
 
@@ -746,6 +980,15 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             while(i < pendingWrites.Count && pendingWrites[i].Due <= index)
             {
                 var p = pendingWrites[i];
+                if(Own(p.Address))
+                {
+                    if(p.Eallow)
+                    {
+                        WriteType2(p.Address & 0xFF, (ushort)p.Value);
+                    }
+                    i++;
+                    continue;
+                }
                 if(cpu != null)
                 {
                     cpu.EallowOverride = p.Eallow;
@@ -1015,6 +1258,17 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             old = mstf;
         }
 
+        protected override void OnSystemConnected()
+        {
+            var cpu = Cpu;
+            if(cpu != null)
+            {
+                cpu.InterruptAcknowledged += Acknowledge;
+            }
+        }
+
+        private const int Bgctl = 0x1E, BackgroundSlice = 200;
+
         private struct PendingWrite
         {
             public int Due;
@@ -1031,7 +1285,13 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         private uint pisrcsel, mstf;
         private readonly uint[] mr = new uint[4];
         private readonly uint[] hist = new uint[8];
-        private bool busy;
+        private readonly uint pcMask;
+        private readonly bool type2;
+        private readonly ushort[] extra = new ushort[0x100];
+        private bool busy, bgRunning, bgDue, backgroundActive;
+        private Context bgContext;
+        private int runIndex, branchDelay;
+        private ushort branchTarget;
         private int generation;
         private int marPending = -1, marPendingIndex, curIndex;
         private ushort marPendingValue;

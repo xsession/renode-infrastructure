@@ -20,13 +20,27 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         /// <summary>OSCCLK in Hz (watchdog, CPU timer 2 options).</summary>
         ulong OscClk { get; }
         event Action ClockChanged;
-        /// <summary>Peripheral clock enable: register 0 (PCLKCR0), 1 (PCLKCR1), 3 (PCLKCR3), 2 (PCLKCR2); bit.</summary>
+        /// <summary>Peripheral clock enable: PCLKCR register number (0-3, up to 21 on the F28004x) and bit.</summary>
         bool ClockEnabled(int register, int bit);
         C2000_PowerMode PowerMode { get; }
         event Action<C2000_PowerMode> PowerChanged;
         /// <summary>ePWM time-base clocks run (PCLKCR0.TBCLKSYNC).</summary>
         bool TimeBaseSync { get; }
         event Action TimeBaseSyncChanged;
+    }
+
+    /// <summary>System control that detects a missing oscillator clock (NMI source).</summary>
+    public interface IC2000_ClockFailSource : IPeripheral
+    {
+        event Action ClockFailed;
+        /// <summary>The NMI watchdog resets the device (reset cause).</summary>
+        void NmiWatchdogReset();
+    }
+
+    /// <summary>System control with software reset bits (SOFTPRESn, numbered like the clock gates).</summary>
+    public interface IC2000_SoftReset : IPeripheral
+    {
+        event Action<int, int> SoftReset;
     }
 
     /// <summary>A GPIO block that reports pin changes and selects the XINT1-3 source pins.</summary>
@@ -68,6 +82,16 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             set
             {
                 system = value;
+                if(system is IC2000_SoftReset resets)
+                {
+                    resets.SoftReset += (register, bit) =>
+                    {
+                        if(register == ClockRegister && bit == ClockBit)
+                        {
+                            Reset();
+                        }
+                    };
+                }
                 OnSystemConnected();
             }
         }
@@ -76,7 +100,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         protected virtual void OnSystemConnected()
         {
         }
-        /// <summary>Clock gate of this block: PCLKCR register (0..3) and bit; -1 for none.</summary>
+        /// <summary>Clock gate of this block: PCLKCR register and bit; -1 for none.</summary>
         public int ClockRegister { get; set; } = -1;
         public int ClockBit { get; set; } = -1;
 
@@ -89,6 +113,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         {
             if(Clocked)
             {
+                SyncTime(machine);      // what the write starts is timed from now, not from the last time the CPU reported its progress
                 Write((int)(offset >> 1), value);
             }
         }
@@ -111,6 +136,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             {
                 return;
             }
+            SyncTime(machine);
             var w = (int)(offset >> 1) & ~1;
             Write32(w, value);
         }

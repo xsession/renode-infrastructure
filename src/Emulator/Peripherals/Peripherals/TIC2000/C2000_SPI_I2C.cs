@@ -20,7 +20,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// SPI, 0x10 words: SPICCR (SPISWRESET 7, CLKPOLARITY 6, SPILBK 4, SPICHAR 3:0), SPICTL
     /// (OVERRUNINTENA 4, CLK_PHASE 3, MASTER 2, TALK 1, SPIINTENA 0), SPISTS (OVERRUN 7, INT 6,
     /// BUFFULL 5), SPIBRR (LSPCLK / (BRR + 1), LSPCLK / 4 for BRR &lt; 3), SPIRXEMU, SPIRXBUF,
-    /// SPITXBUF, SPIDAT, 4-level FIFOs (SPIFFTX/RX/CT), SPIPRI.
+    /// SPITXBUF, SPIDAT, FIFOs of <c>fifoDepth</c> (4 or 16) levels (SPIFFTX/RX/CT), SPIPRI.
     ///
     /// Master: writing SPIDAT (or SPITXBUF / the TX FIFO) shifts SPICHAR + 1 bits, left-justified,
     /// MSB first, to the attached <see cref="ISPIPeripheral"/> (one Transmit per byte, two for
@@ -29,13 +29,22 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// Slave: <see cref="SlaveTransfer"/> clocks one character in and returns the TX data.
     /// Interrupts: SPIRXINT (INT_FLAG / OVERRUN, or RX FIFO level), SPITXINT (TX FIFO level).
     /// </summary>
-    public class C2000_SPI : NullRegistrationPointPeripheralContainer<ISPIPeripheral>, IWordPeripheral, IDoubleWordPeripheral, IKnownSize
+    public class C2000_SPI : NullRegistrationPointPeripheralContainer<ISPIPeripheral>, IWordPeripheral, IDoubleWordPeripheral, IGPIOReceiver, IKnownSize
     {
-        public C2000_SPI(IMachine machine) : base(machine)
+        public C2000_SPI(IMachine machine, int fifoDepth = 4) : base(machine)
         {
+            this.fifoDepth = fifoDepth;
             this.machine = machine;
             RXINT = new GPIO();
             TXINT = new GPIO();
+            RXDMA = new GPIO();
+            TXDMA = new GPIO();
+            CLK = new GPIO();
+            SIMO = new GPIO();
+            SOMI = new GPIO();
+            STE = new GPIO();
+            DriveMaster = new GPIO();
+            DriveSlave = new GPIO();
             shifter = new LimitTimer(machine.ClockSource, 1000000000, this, "spi", limit: 1, direction: Direction.Ascending,
                 workMode: WorkMode.OneShot, eventEnabled: true);
             shifter.LimitReached += ShiftDone;
@@ -44,6 +53,32 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         public GPIO RXINT { get; }
         public GPIO TXINT { get; }
+        /// <summary>DMA request, active while the receive FIFO holds at least RXFFIL words (whatever RXFFIENA says).</summary>
+        public GPIO RXDMA { get; }
+        /// <summary>DMA request, active while the transmit FIFO holds fewer than TXFFIL words.</summary>
+        public GPIO TXDMA { get; }
+
+        /// <summary>The lines, driven with <see cref="DrivePins"/>: CLK, SIMO and STE by the master, SOMI by the slave.</summary>
+        public GPIO CLK { get; }
+        public GPIO SIMO { get; }
+        public GPIO SOMI { get; }
+        public GPIO STE { get; }
+        /// <summary>Set while this module drives CLK, SIMO and STE, or SOMI: the pin multiplexer needs the direction.</summary>
+        public GPIO DriveMaster { get; }
+        public GPIO DriveSlave { get; }
+
+        /// <summary>Puts every bit on the pins and takes the received ones from there: for chips wired pin to pin.
+        /// Off (default), an attached <see cref="ISPIPeripheral"/> gets whole characters, which is much faster.</summary>
+        public bool DrivePins
+        {
+            get => drivePins;
+            set
+            {
+                drivePins = value;
+                UpdateDirection();
+            }
+        }
+
         public long Size => 0x20;
         public IC2000_System System { get; set; }
         public int ClockRegister { get; set; } = -1;
@@ -77,6 +112,9 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             rxfifo.Clear();
             shifter.Enabled = false;
             rxOn = txOn = false;
+            RXDMA?.Unset();
+            TXDMA?.Unset();
+            UpdateDirection();
         }
 
         public ushort ReadWord(long offset) => Clocked ? Read((int)(offset >> 1)) : (ushort)0;
@@ -85,6 +123,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         {
             if(Clocked)
             {
+                C2000_Peripheral.SyncTime(machine);
                 Write((int)(offset >> 1), value);
             }
         }
@@ -100,6 +139,64 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         /// <summary>Device used when none is attached (an on-chip loopback, e.g. the F28M35x SERPLOOP).</summary>
         public ISPIPeripheral LoopbackPeer { get; set; }
 
+        /// <summary>Pins: 0 CLK, 1 SIMO, 2 STE, 3 SOMI.</summary>
+        public void OnGPIO(int number, bool value)
+        {
+            if(number < 0 || number > 3 || line[number] == value)
+            {
+                return;
+            }
+            line[number] = value;
+            if(!DrivePins || Bit(ctl, 2) || !Bit(ccr, 7))
+            {
+                return;
+            }
+            bool idle = Bit(ccr, 6), phase = Bit(ctl, 3), selected = Bit(pri, 0) || line[2] == Bit(pri, 1);
+            if(number == 2)
+            {
+                taken = 0;              // a new character starts with the select line
+                if(selected && phase)
+                {
+                    Launch();
+                }
+            }
+            else if(number == 0 && selected)
+            {
+                // without phase data changes with the leading clock edge, with phase half a period before it
+                if((value != idle) != phase)
+                {
+                    Launch();
+                    return;
+                }
+                incoming = incoming << 1 | (line[1] ? 1u : 0);
+                if(++taken >= Bits)
+                {
+                    taken = 0;
+                    Received((ushort)(incoming & CharMask));
+                    Evaluate();
+                }
+            }
+        }
+
+        /// <summary>Slave: the next bit on SOMI.</summary>
+        private void Launch()
+        {
+            if(taken == 0)
+            {
+                outgoing = FifoMode && txfifo.Count > 0 ? txfifo.Dequeue() : dat;
+                if(!FifoMode && txPending)
+                {
+                    dat = txbuf;
+                    txPending = false;
+                }
+                Evaluate();
+            }
+            if(Bit(ctl, 1))
+            {
+                SOMI.Set((outgoing >> (15 - taken) & 1) != 0);
+            }
+        }
+
         /// <summary>Slave mode: the master clocks <paramref name="data"/> in; returns the outgoing character.</summary>
         public ushort SlaveTransfer(ushort data)
         {
@@ -107,14 +204,14 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             {
                 return 0xFFFF;
             }
-            ushort outgoing;
+            ushort answer;
             if(FifoMode && txfifo.Count > 0)
             {
-                outgoing = txfifo.Dequeue();
+                answer = txfifo.Dequeue();
             }
             else
             {
-                outgoing = dat;
+                answer = dat;
                 if(txPending)
                 {
                     dat = txbuf;
@@ -122,7 +219,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 }
             }
             Received((ushort)(data & CharMask));
-            return Bit(ctl, 1) ? (ushort)(outgoing >> (16 - Bits)) : (ushort)0xFFFF;
+            return Bit(ctl, 1) ? (ushort)(answer >> (16 - Bits)) : (ushort)0xFFFF;
         }
 
         private bool Clocked => System == null || ClockRegister < 0 || System.ClockEnabled(ClockRegister, ClockBit);
@@ -156,8 +253,8 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             }
             case 0x8: return txbuf;
             case 0x9: return dat;
-            case 0xA: return (ushort)((fftx & 0xE0BF) | (Math.Min(4, txfifo.Count) << 8));
-            case 0xB: return (ushort)((ffrx & 0xE0BF) | (Math.Min(4, rxfifo.Count) << 8));
+            case 0xA: return (ushort)((fftx & 0xE0BF) | (Math.Min(fifoDepth, txfifo.Count) << 8));
+            case 0xB: return (ushort)((ffrx & 0xE0BF) | (Math.Min(fifoDepth, rxfifo.Count) << 8));
             case 0xC: return ffct;
             case 0xF: return pri;
             default: return 0;
@@ -177,8 +274,12 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                     shifter.Enabled = false;
                     txPending = false;
                 }
+                UpdateDirection();
                 break;
-            case 0x1: ctl = (ushort)(value & 0x1F); break;
+            case 0x1:
+                ctl = (ushort)(value & 0x1F);
+                UpdateDirection();
+                break;
             case 0x2:
                 if(Bit(value, 7))
                 {
@@ -190,7 +291,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 txbuf = value;
                 if(FifoMode)
                 {
-                    if(txfifo.Count < 4)
+                    if(txfifo.Count < fifoDepth)
                     {
                         txfifo.Enqueue(value);
                     }
@@ -224,7 +325,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                     txfifo.Clear();
                 }
                 fftx = (ushort)((fftx & 0x0080) | (value & 0xE03F));
-                StartMaster();
+                if(FifoMode)
+                {
+                    StartMaster();      // words that waited for TXFIFO or SPIRST
+                }
                 break;
             case 0xB:
                 if(Bit(value, 6))
@@ -269,20 +373,66 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             }
             shiftWord = word;
             shifting = true;
+            if(DrivePins && !Bit(ccr, 4))
+            {
+                position = 0;
+                incoming = 0;
+                STE.Set(Bit(pri, 1));
+                CLK.Set(Bit(ccr, 6));
+                Clock();
+                return;
+            }
             shifter.Limit = (ulong)Math.Max(1, Math.Round((Bits + (FifoMode ? (ffct & 0xFF) : 0)) * 1e9 / BitRate));
+            shifter.Value = 0;
+            shifter.Enabled = true;
+        }
+
+        /// <summary>Master on the pins: one half of a bit.</summary>
+        private void Clock()
+        {
+            bool idle = Bit(ccr, 6), phase = Bit(ctl, 3), second = (position & 1) != 0;
+            if(!second)
+            {
+                if(Bit(ctl, 1))
+                {
+                    SIMO.Set((shiftWord >> (15 - position / 2) & 1) != 0);
+                }
+                CLK.Set(phase ? idle : !idle);
+            }
+            else
+            {
+                CLK.Set(phase ? !idle : idle);
+                incoming = incoming << 1 | (line[3] ? 1u : 0);
+            }
+            position++;
+            var last = position == 2 * Bits;
+            shifter.Limit = (ulong)Math.Max(1, Math.Round((0.5 + (last && FifoMode ? ffct & 0xFF : 0)) * 1e9 / BitRate));
             shifter.Value = 0;
             shifter.Enabled = true;
         }
 
         private void ShiftDone()
         {
-            shifting = false;
             var bits = Bits;
+            if(DrivePins && !Bit(ccr, 4))
+            {
+                if(position < 2 * bits)
+                {
+                    Clock();
+                    return;
+                }
+                CLK.Set(Bit(ccr, 6));
+            }
+            shifting = false;
             var outBits = (ushort)(shiftWord >> (16 - bits));     // left-justified -> right
             ushort inBits;
             if(Bit(ccr, 4))
             {
                 inBits = outBits;
+            }
+            else if(DrivePins)
+            {
+                inBits = (ushort)incoming;
             }
             else
             {
@@ -309,6 +459,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             {
                 StartMaster();
             }
+            if(DrivePins && !shifting)
+            {
+                STE.Set(!Bit(pri, 1));
+            }
             if(!shifting && !FifoMode)
             {
                 RegisteredPeripheral?.FinishTransmission();
@@ -324,7 +478,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         {
             if(FifoMode)
             {
-                if(rxfifo.Count >= 4)
+                if(rxfifo.Count >= fifoDepth)
                 {
                     ffrx |= 0x8000;
                 }
@@ -343,6 +497,18 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 sts |= 0x40;            // INT_FLAG
             }
             Evaluate();
+        }
+
+        private void UpdateDirection()
+        {
+            var on = drivePins && Bit(ccr, 7) && !Bit(ccr, 4);
+            if(on && Bit(ctl, 2) && !DriveMaster.IsSet)
+            {
+                CLK.Set(Bit(ccr, 6));       // the idle levels
+                STE.Set(!Bit(pri, 1));
+            }
+            DriveMaster.Set(on && Bit(ctl, 2));
+            DriveSlave.Set(on && !Bit(ctl, 2) && Bit(ctl, 1));
         }
 
         private void Evaluate()
@@ -376,20 +542,28 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             }
             rxOn = rx;
             txOn = tx;
+            RXDMA.Set(FifoMode && rxfifo.Count > 0 && rxfifo.Count >= (ffrx & 0x1F));
+            TXDMA.Set(FifoMode && Bit(ccr, 7) && txfifo.Count < (fftx & 0x1F));
         }
 
         private static bool Bit(uint v, int b) => (v & (1u << b)) != 0;
 
         private ushort ccr, ctl, sts, brr, rxbuf, txbuf, dat, fftx, ffrx, ffct, pri, shiftWord;
         private bool txPending, shifting, rxOn, txOn;
+        private int position, taken;
+        private uint incoming;
+        private ushort outgoing;
+        private readonly bool[] line = { false, false, true, false };
         private readonly Queue<ushort> txfifo = new Queue<ushort>(), rxfifo = new Queue<ushort>();
+        private bool drivePins;
         private readonly LimitTimer shifter;
+        private readonly int fifoDepth;
         private readonly IMachine machine;
     }
 
     /// <summary>
     /// I2C, 0x22 words: I2COAR, I2CIER, I2CSTR, I2CCLKL/H, I2CCNT, I2CDRR, I2CSAR, I2CDXR, I2CMDR,
-    /// I2CISRC, I2CEMDR, I2CPSC, I2CFFTX/RX (4-level FIFOs).
+    /// I2CISRC, I2CEMDR, I2CPSC, I2CFFTX/RX (FIFOs of <c>fifoDepth</c> (4 or 16) levels).
     ///
     /// Master transmitter/receiver with the attached <see cref="II2CPeripheral"/>s: STT sends START
     /// and the address (I2CSAR, 7-bit), NACK when nobody answers; with TRX the data bytes come
@@ -402,8 +576,9 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// </summary>
     public class C2000_I2C : SimpleContainer<II2CPeripheral>, IWordPeripheral, IDoubleWordPeripheral, IKnownSize
     {
-        public C2000_I2C(IMachine machine) : base(machine)
+        public C2000_I2C(IMachine machine, int fifoDepth = 4) : base(machine)
         {
+            this.fifoDepth = fifoDepth;
             INT1 = new GPIO();
             INT2 = new GPIO();
             bus = new LimitTimer(machine.ClockSource, 1000000000, this, "i2c", limit: 1, direction: Direction.Ascending,
@@ -458,6 +633,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         {
             if(Clocked)
             {
+                C2000_Peripheral.SyncTime(machine);      // bit times start at the write
                 Write((int)(offset >> 1), value);
             }
         }
@@ -520,8 +696,8 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             }
             case 0xB: return emdr;
             case 0xC: return psc;
-            case 0x20: return (ushort)((fftx & 0x60BF) | (Math.Min(4, txfifo.Count) << 8));
-            case 0x21: return (ushort)((ffrx & 0x20BF) | (Math.Min(4, rxfifo.Count) << 8));
+            case 0x20: return (ushort)((fftx & 0x60BF) | (Math.Min(fifoDepth, txfifo.Count) << 8));
+            case 0x21: return (ushort)((ffrx & 0x20BF) | (Math.Min(fifoDepth, rxfifo.Count) << 8));
             default: return 0;
             }
         }
@@ -541,9 +717,14 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 dxr = (ushort)(value & 0xFF);
                 if(FifoMode)
                 {
-                    if(txfifo.Count < 4)
+                    if(txfifo.Count < fifoDepth)
                     {
                         txfifo.Enqueue(dxr);
+                    }
+                    if(txfifo.Count > (fftx & 0x1F))
+                    {
+                        // TI's i2c_ex6 needs this: it enables the interrupt with two bytes waiting and then, in the interrupt, adds 16
+                        fftx &= 0xFF7F;
                     }
                 }
                 else
@@ -560,6 +741,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 if(Bit(value, 6))
                 {
                     fftx &= 0xFF7F;
+                    int2On = false;     // a flag whose condition still holds interrupts again
                 }
                 if(!Bit(value, 13))
                 {
@@ -572,6 +754,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 if(Bit(value, 6))
                 {
                     ffrx &= 0xFF7F;
+                    int2On = false;
                 }
                 if(!Bit(value, 13))
                 {
@@ -592,6 +775,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 // IRS low: module in reset
                 str = 0x0410;
                 state = State.Idle;
+                restart = false;
                 pending = null;
                 bus.Enabled = false;
                 device = null;
@@ -599,16 +783,38 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             }
             if(Bit(mdr, 13) && Bit(mdr, 10))
             {
-                // START (or repeated START)
-                Flush();
-                remaining = cnt;
-                str |= 0x1000;      // BB
-                After(1 + 9, SendAddress);
+                // START (or repeated START): a transfer that is still running ends first
+                if(pending != null && (state == State.Writing || state == State.Reading))
+                {
+                    restart = true;
+                }
+                else if(state != State.Starting)
+                {
+                    Start();
+                }
             }
             else if(Bit(mdr, 11) && !Bit(old, 11) && state == State.Waiting)
             {
                 After(1, Stop);
             }
+            else if(Bit(mdr, 11) && Bit(mdr, 7) && !Bit(old, 11) && pending == null)
+            {
+                Continue();         // repeat mode: STOP when the data is out
+            }
+        }
+
+        private void Start()
+        {
+            restart = false;
+            Flush();
+            remaining = cnt;
+            str = (ushort)(str & ~0x0004 | 0x1000);      // BB; ARDY clears
+            state = State.Starting;
+            After(1, () =>
+            {
+                remaining = cnt;        // the count is taken with the START condition on the bus, some microseconds after STT is written
+                After(9, SendAddress);
+            });
         }
 
         private void SendAddress()
@@ -627,7 +833,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 if(device == null)
                 {
                     this.Log(LogLevel.Debug, "I2C: no device at 0x{0:X2}", address);
-                    str |= 0x0002;      // NACK
+                    str |= 0x0006;      // NACK, and the registers are free again (ARDY)
                     state = State.Waiting;
                     if(Bit(mdr, 11))
                     {
@@ -639,6 +845,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 state = read ? State.Reading : State.Writing;
             }
             str = (ushort)(read ? str & ~0x4000 : str | 0x4000);       // SDIR
+            if(Bit(mdr, 7) && !read)
+            {
+                str |= 0x0004;          // repeat mode: ARDY at the end of each byte sent
+            }
             Continue();
             Evaluate();
         }
@@ -646,11 +856,16 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         /// <summary>Move the transfer on when data / space is available.</summary>
         private void Continue()
         {
-            if(pending != null || state == State.Idle || state == State.Waiting)
+            if(pending != null || state == State.Idle || state == State.Waiting || state == State.Starting)
             {
                 return;
             }
             var repeat = Bit(mdr, 7);
+            if(restart && (repeat || remaining == 0))
+            {
+                Start();
+                return;
+            }
             if(!repeat && remaining == 0)
             {
                 state = State.Waiting;
@@ -672,6 +887,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 {
                     if(txfifo.Count == 0)
                     {
+                        if(repeat && Bit(mdr, 11))
+                        {
+                            After(1, Stop);
+                        }
                         return;         // clock stretching until data arrives
                     }
                     b = txfifo.Dequeue();
@@ -680,6 +899,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 {
                     if(!dxrFull)
                     {
+                        if(repeat && Bit(mdr, 11))
+                        {
+                            After(1, Stop);
+                        }
                         return;
                     }
                     b = dxr;
@@ -697,6 +920,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                     {
                         writeBuffer.Add((byte)b);
                     }
+                    if(Bit(mdr, 7))
+                    {
+                        str |= 0x0004;
+                    }
                     remaining = (ushort)(remaining - 1);
                     Continue();
                     Evaluate();
@@ -704,7 +931,12 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             }
             else
             {
-                var space = FifoMode ? rxfifo.Count < 4 : !Bit(str, 3);
+                if(repeat && Bit(mdr, 11))
+                {
+                    After(1, Stop);
+                    return;
+                }
+                var space = FifoMode ? rxfifo.Count < fifoDepth : !Bit(str, 3);
                 if(!space)
                 {
                     return;
@@ -733,7 +965,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         {
             if(FifoMode)
             {
-                if(rxfifo.Count < 4)
+                if(rxfifo.Count < fifoDepth)
                 {
                     rxfifo.Enqueue(data);
                 }
@@ -814,10 +1046,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         private static bool Bit(uint v, int b) => (v & (1u << b)) != 0;
 
-        private enum State { Idle, Writing, Reading, Waiting }
+        private enum State { Idle, Starting, Writing, Reading, Waiting }
 
         private ushort oar, ier, str, clkl, clkh, cnt, drr, sar, dxr, mdr, emdr, psc, fftx, ffrx, remaining;
-        private bool int1On, int2On, dxrFull;
+        private bool int1On, int2On, dxrFull, restart;
         private byte loopbackByte;
         private State state;
         private Action pending;
@@ -825,5 +1057,6 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         private readonly List<byte> writeBuffer = new List<byte>();
         private readonly Queue<ushort> txfifo = new Queue<ushort>(), rxfifo = new Queue<ushort>();
         private readonly LimitTimer bus;
+        private readonly int fifoDepth;
     }
 }

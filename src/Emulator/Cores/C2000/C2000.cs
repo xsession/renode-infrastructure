@@ -102,6 +102,9 @@ namespace Antmicro.Renode.Peripherals.CPU
         /// <summary>ESTOP0 (0) / ESTOP1 (1) executed.</summary>
         public event Action<int> EmulationStop;
 
+        /// <summary>IACK #value executed (the CLA can take its tasks from it).</summary>
+        public event Action<int> InterruptAcknowledged;
+
         /// <summary>Pause the emulation on ESTOP0 (software breakpoint); otherwise it is a no-op.</summary>
         public bool PauseOnEstop { get; set; }
 
@@ -294,6 +297,12 @@ namespace Antmicro.Renode.Peripherals.CPU
             {
                 machine.PauseAndRequestEmulationPause();
             }
+        }
+
+        [Export]
+        private void OnIack(int value)
+        {
+            InterruptAcknowledged?.Invoke(value);
         }
 
         [Export]

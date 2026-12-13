@@ -17,6 +17,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// GPIO inputs are the PERINTSEL trigger numbers (1 ADCINT1, 2 ADCINT2, 3-5 XINT1-3, 7-10 and
     /// 30-31 USB endpoints, 11-13 TINT0-2, 14 MXEVTA, 15 MREVTA, 18-29 ePWM2-7 SOCA/SOCB); a rising
     /// edge latches PERINTFLG of every channel selecting it (OVRFLG when already latched).
+    /// Inputs 32-37 are level requests of channels 1-6 (SPI FIFOs): they trigger for as long as they are active.
     /// A latched trigger on a running channel with PERINTE runs the state machine of SPRUH18
     /// figure 11-5: at the start of a transfer the shadow pointers become active and the counts
     /// are loaded (channel interrupt when CHINTMODE = 0); each burst moves BURST_SIZE + 1 16-bit words
@@ -31,6 +32,18 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     {
         /// <summary>The C28x whose address map the DMA uses (needed when other CPUs share the machine).</summary>
         public CPU.C2000 Cpu { get; set; }
+
+        /// <summary>SRC/DST_WRAP_SIZE after a reset: 0 in the manuals of the older chips. On the F28004x it has to be 0xFFFF (no wrapping): TI's
+        /// examples (adc_ex6, dma_ex1, lin_ex3 and others) move whole buffers without writing these registers.</summary>
+        public ushort WrapSizeAfterReset
+        {
+            get => wrapSizeAfterReset;
+            set
+            {
+                wrapSizeAfterReset = value;
+                Reset();
+            }
+        }
 
         public C2000_DMA(IMachine machine) : base(machine, 0xE0)
         {
@@ -62,11 +75,18 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             foreach(var c in ch)
             {
                 c.Reset();
+                c.SrcWrapSize = c.DstWrapSize = wrapSizeAfterReset;
             }
         }
 
         public void OnGPIO(int number, bool value)
         {
+            if(number >= LevelInputs && number < LevelInputs + 6)
+            {
+                request[number - LevelInputs] = value;
+                Service();
+                return;
+            }
             if(!value || number <= 0 || number > 31)
             {
                 return;
@@ -210,6 +230,9 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             Service();
         }
 
+        private const int LevelInputs = 32;
+        private readonly bool[] request = new bool[6];
+
         private void Trigger(int n)
         {
             var c = ch[n];
@@ -246,7 +269,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                     for(var i = 0; i < 6; i++)
                     {
                         var c = ch[i];
-                        if(c.Running && c.PerIntFlag && Bit(c.Mode, 8))
+                        if(c.Running && (c.PerIntFlag || request[i]) && Bit(c.Mode, 8))
                         {
                             RunBursts(i);
                             any = true;
@@ -356,7 +379,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             c.Pointers[7] = (uint)(c.Pointers[7] + c.DstTransferStep) & 0x3FFFFF;
         }
 
-        private ushort debugctrl, priority1;
+        private ushort debugctrl, priority1, wrapSizeAfterReset;
         private bool servicing;
         private readonly Channel[] ch = new Channel[6];
         private readonly GPIO[] irq;

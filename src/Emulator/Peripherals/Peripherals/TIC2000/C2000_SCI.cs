@@ -16,7 +16,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 {
     /// <summary>
     /// SCI (UART), 0x10 words: SCICCR, SCICTL1/2, baud (BRR = HBAUD:LBAUD, rate LSPCLK / ((BRR + 1) x 8),
-    /// or LSPCLK / 16 for BRR = 0), SCIRXST, SCIRXEMU, SCIRXBUF, SCITXBUF, 4-level FIFOs (SCIFFTX/RX/CT),
+    /// or LSPCLK / 16 for BRR = 0), SCIRXST, SCIRXEMU, SCIRXBUF, SCITXBUF, FIFOs of <c>fifoDepth</c> (4 or 16) levels (SCIFFTX/RX/CT),
     /// SCIPRI.
     ///
     /// Characters take (start + SCICHAR + 1 + parity + stop) bit times: TXBUF moves to the shift
@@ -31,8 +31,9 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// </summary>
     public class C2000_SCI : C2000_Peripheral, IUART
     {
-        public C2000_SCI(IMachine machine) : base(machine, 0x10)
+        public C2000_SCI(IMachine machine, int fifoDepth = 4) : base(machine, 0x10)
         {
+            this.fifoDepth = fifoDepth;
             RXINT = new GPIO();
             TXINT = new GPIO();
             shifter = new LimitTimer(machine.ClockSource, 1000000000, this, "tx", limit: 1, direction: Direction.Ascending,
@@ -117,8 +118,8 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             case 0x6: return Peek();
             case 0x7: return ReadRx();
             case 0x9: return txLast;
-            case 0xA: return (ushort)((fftx & 0xE0BF) | (Math.Min(4, txfifo.Count) << 8));
-            case 0xB: return (ushort)((ffrx & 0xE0BF) | (Math.Min(4, rxfifo.Count) << 8));
+            case 0xA: return (ushort)((fftx & 0xE0BF) | (Math.Min(fifoDepth, txfifo.Count) << 8));
+            case 0xB: return (ushort)((ffrx & 0xE0BF) | (Math.Min(fifoDepth, rxfifo.Count) << 8));
             case 0xC: return ffct;
             case 0xF: return pri;
             default: return 0;
@@ -189,7 +190,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         private bool FifoMode => Bit(fftx, 14) && Bit(fftx, 15);
         private bool Running => Bit(ctl1, 5);
-        private bool TxReady => FifoMode ? txfifo.Count < 4 : txbuf == null;
+        private bool TxReady => FifoMode ? txfifo.Count < fifoDepth : txbuf == null;
         private bool TxEmpty => txbuf == null && !shifting && txfifo.Count == 0;
 
         private void WriteTx(byte value)
@@ -201,7 +202,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             }
             if(FifoMode)
             {
-                if(txfifo.Count < 4)
+                if(txfifo.Count < fifoDepth)
                 {
                     txfifo.Enqueue(value);
                 }
@@ -266,7 +267,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             }
             if(FifoMode)
             {
-                if(rxfifo.Count >= 4)
+                if(rxfifo.Count >= fifoDepth)
                 {
                     ffrx |= 0x8000;     // RXFFOVF
                 }
@@ -359,5 +360,6 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         private readonly Queue<byte> txfifo = new Queue<byte>();
         private readonly Queue<ushort> rxfifo = new Queue<ushort>();
         private readonly LimitTimer shifter;
+        private readonly int fifoDepth;
     }
 }

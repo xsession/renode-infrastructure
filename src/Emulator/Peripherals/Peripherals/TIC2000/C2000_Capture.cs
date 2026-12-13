@@ -23,11 +23,30 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// CTR = PRD), output APWM (pin) high from 0 to CMP (APWMPOL inverts); CTR = PRD and CTR = CMP
     /// events. Sync: input 1 (SYNCI) loads CTRPHS with SYNCI_EN; SWSYNC; SYNCO per SYNCO_SEL.
     /// Interrupt: INT when an enabled flag is set (a new one after ECFLG.INT is cleared).
+    ///
+    /// With <c>xbar</c> (F28004x, type 1) the input is the crossbar source ECCTL0.INPUTSEL selects instead of input 0,
+    /// ECCTL2 has CTRFILTRESET, DMAEVTSEL (output DMA) and MODCNTRSTS; with <c>highResolution</c> (eCAP6, eCAP7) the block has the HRCAP registers
+    /// at 0x20-0x3F: HRCTL.HRE makes the captures times in 1/128 of 10 ns units (exact, so the calibration measures a factor of 1), the calibration
+    /// takes HRCALPRD SYSCLK cycles and raises HRINT.
     /// </summary>
     public class C2000_ECAP : C2000_Peripheral, IGPIOReceiver
     {
-        public C2000_ECAP(IMachine machine) : base(machine, 0x20)
+        public C2000_ECAP(IMachine machine, C2000_F28004x_XBAR xbar = null, bool highResolution = false) : base(machine, highResolution ? 0x40 : 0x20)
         {
+            this.xbar = xbar;
+            this.highResolution = highResolution;
+            DMA = new GPIO();
+            HRINT = new GPIO();
+            if(xbar != null)
+            {
+                xbar.CaptureSourceChanged += (code, value) =>
+                {
+                    if(code == ctl0 && Clocked)
+                    {
+                        OnGPIO(0, value);
+                    }
+                };
+            }
             INT = new GPIO();
             APWM = new GPIO();
             APWMEN = new GPIO();
@@ -43,8 +62,11 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         /// <summary>Set in APWM mode: the eCAP pin is an output (a bidirectional pin mux drives it).</summary>
         public GPIO APWMEN { get; }
 
-        private bool deltaReset;
         public GPIO SYNCO { get; }
+        /// <summary>DMA request of capture event DMAEVTSEL (type 1).</summary>
+        public GPIO DMA { get; }
+        /// <summary>HRCAP calibration interrupt.</summary>
+        public GPIO HRINT { get; }
 
         public override void Reset()
         {
@@ -52,6 +74,9 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             ctrphs = 0;
             ctl1 = 0;
             ctl2 = 0x0006;
+            ctl0 = 0x7F;
+            Array.Clear(hr, 0, hr.Length);
+            deltaReset = false;
             eint = flg = 0;
             mod4 = 0;
             prescaleCount = 0;
@@ -106,7 +131,12 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 }
             }
             var ts = Tsctr;
-            if(deltaReset && ts > 0)
+            if(highResolution && Bit(hr[0], 0))
+            {
+                // 1/128 of the 10 ns SYSCLK period since the last reset of the counter
+                ts = (uint)(long)Math.Round((machine.LocalTimeSource.ElapsedVirtualTime.TotalSeconds - hrStart) * 1e8 * 128);
+            }
+            else if(deltaReset && ts > 0)
             {
                 ts--;           // the counter reset of the previous event took that cycle's increment
             }
@@ -115,6 +145,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 cap[mod4] = ts;
             }
             SetFlag(1 + mod4);
+            if(xbar != null && ((ctl2 >> 12) & 3) == mod4)
+            {
+                DMA.Blink();
+            }
             if(Bit(ctl1, 2 * mod4 + 1))
             {
                 Load(0);    // delta mode
@@ -145,11 +179,12 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             case 0x03: return (ushort)(ctrphs >> 16);
             case 0x04: case 0x06: case 0x08: case 0x0A: return (ushort)cap[(word - 4) / 2];
             case 0x05: case 0x07: case 0x09: case 0x0B: return (ushort)(cap[(word - 5) / 2] >> 16);
+            case 0x12: return xbar == null ? (ushort)0 : ctl0;
             case 0x14: return ctl1;
-            case 0x15: return ctl2;
+            case 0x15: return xbar == null ? ctl2 : (ushort)(ctl2 | (mod4 << 14));
             case 0x16: return eint;
             case 0x17: return flg;
-            default: return 0;
+            default: return word >= 0x20 ? ReadHr(word - 0x20) : (ushort)0;
             }
         }
 
@@ -171,6 +206,13 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 }
                 break;
             }
+            case 0x12:
+                if(xbar != null)
+                {
+                    ctl0 = (ushort)(value & 0x7F);
+                    lastInput = xbar.CaptureSource(ctl0);
+                }
+                break;
             case 0x14: ctl1 = value; break;
             case 0x15:
                 if(Bit(value, 3))
@@ -188,7 +230,13 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 }
                 var wasRunning = Bit(ctl2, 4);
                 var keep = Tsctr;
-                ctl2 = (ushort)(value & 0x06F7);
+                ctl2 = (ushort)(value & (xbar == null ? 0x06F7 : 0x36F7));
+                if(xbar != null && Bit(value, 11))
+                {
+                    mod4 = 0;           // CTRFILTRESET: event counter, filter and flags
+                    flg = 0;
+                    intPending = false;
+                }
                 APWMEN.Set(Bit(ctl2, 9));
                 if(wasRunning != Bit(ctl2, 4))
                 {
@@ -217,6 +265,73 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                     }
                 }
                 break;
+            default:
+                if(word >= 0x20)
+                {
+                    WriteHr(word - 0x20, value);
+                }
+                break;
+            }
+        }
+
+        private ushort ReadHr(int word) => word == 8 || word == 10 ? (ushort)0 : hr[word];
+
+        private void WriteHr(int word, ushort value)
+        {
+            if(!Eallow)
+            {
+                return;
+            }
+            switch(word)
+            {
+            case 0x00:
+                hr[0] = (ushort)((value & 0x2F) | (hr[0] & 0x10));
+                if(Bit(value, 3) || (Bit(value, 5) && !Bit(hr[0], 4)))
+                {
+                    Calibrate();
+                }
+                break;
+            case 0x06: case 0x0E: case 0x0F: case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15:
+                break;
+            case 0x08: hr[6] &= (ushort)~value; break;
+            case 0x0A: hr[6] |= (ushort)(value & 6); RaiseHr(); break;
+            default: hr[word] = value; break;
+            }
+        }
+
+        private void Calibrate()
+        {
+            hr[0] = (ushort)((hr[0] & ~8) | 0x10);          // CALIBSTS: running
+            var period = hr[0x0C] | ((uint)hr[0x0D] << 16);
+            var sequence = ++calibration;
+            machine.ScheduleAction(TimeInterval.FromSeconds(Math.Max(1.0, period) / Math.Max(1, SysClk)), _ =>
+            {
+                if(sequence != calibration || !Bit(hr[0], 4))
+                {
+                    return;
+                }
+                hr[0] &= 0xFFEF;
+                // both clocks counted the same number of 1/128 SYSCLK parts
+                foreach(var at in new[] { 0x0E, 0x10, 0x12, 0x14 })
+                {
+                    hr[at] = (ushort)period;
+                    hr[at + 1] = (ushort)(period >> 16);
+                }
+                hr[6] |= 2;
+                RaiseHr();
+                if(Bit(hr[0], 5))
+                {
+                    Calibrate();
+                }
+            });
+        }
+
+        private void RaiseHr()
+        {
+            if((hr[6] & hr[4] & 6) != 0 && !Bit(hr[6], 0))
+            {
+                hr[6] |= 1;
+                HRINT.Blink();
             }
         }
 
@@ -241,6 +356,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         private void Load(uint value)
         {
             deltaReset = false;
+            hrStart = machine.LocalTimeSource.ElapsedVirtualTime.TotalSeconds - value / 1e8 / 128;
             counter.Enabled = false;
             baseCtr = value;
             counter.Value = 0;
@@ -354,13 +470,20 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         private ushort ctl1, ctl2, eint, flg;
         private int mod4, prescaleCount;
         private bool armed, lastInput, intPending;
+        private bool deltaReset;
+        private ushort ctl0;
+        private double hrStart;
+        private int calibration;
+        private readonly ushort[] hr = new ushort[0x20];
+        private readonly bool highResolution;
+        private readonly C2000_F28004x_XBAR xbar;
         private readonly LimitTimer counter;
     }
 
     /// <summary>
     /// Enhanced QEP, 0x22 words. Inputs: 0 QEPA, 1 QEPB, 2 QEPI (index), 3 QEPS (strobe).
     ///
-    /// QDECCTL.QSRC: quadrature (x4 per edge, x2 with XCR on QEPA edges only; SWAP, polarities
+    /// QDECCTL.QSRC: quadrature (x4, XCR has no effect; SWAP, polarities
     /// QAP/QBP/QIP/QSP), direction-count (QEPA clock, QEPB direction), up or down count.
     /// QPOSCNT counts between 0 and QPOSMAX (PCRM: reset on index, on max, on first index, on
     /// unit time-out); QPOSINIT loads on index/strobe per IEI/SEI or SWI; QPOSILAT/QPOSSLAT latch
@@ -652,10 +775,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             {
             case 0:
             {
-                if(Bit(decctl, 11) && !isA)
-                {
-                    return;     // x2 resolution: QEPA edges only
-                }
+                // always all four edges: XCR divides only the clock of the other modes (TI's eqep_ex5 counts x4 with XCR = 1)
                 // direction from the quadrature state change
                 var dir = isA ? (qa != qb ? 1 : -1) : (qa == qb ? 1 : -1);
                 Count(dir);

@@ -13,11 +13,12 @@ using Antmicro.Renode.Time;
 
 namespace Antmicro.Renode.Peripherals.TIC2000
 {
-    /// <summary>PIE vector table RAM (0x0D00, 256 words; writes need EALLOW).</summary>
+    /// <summary>PIE vector table RAM (0x0D00, 256 words, 512 with 16 channels per group; writes need EALLOW).</summary>
     public class C2000_PIEVectors : C2000_Peripheral
     {
-        public C2000_PIEVectors(IMachine machine) : base(machine, 0x100)
+        public C2000_PIEVectors(IMachine machine, int words = 0x100) : base(machine, words)
         {
+            vectors = new ushort[words];
             Reset();
         }
 
@@ -28,17 +29,17 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             Array.Clear(vectors, 0, vectors.Length);
         }
 
-        protected override ushort Read(int word) => word < 0x100 ? vectors[word] : (ushort)0;
+        protected override ushort Read(int word) => word < vectors.Length ? vectors[word] : (ushort)0;
 
         protected override void Write(int word, ushort value)
         {
-            if(word < 0x100 && Eallow)
+            if(word < vectors.Length && Eallow)
             {
                 vectors[word] = value;
             }
         }
 
-        private readonly ushort[] vectors = new ushort[0x100];
+        private readonly ushort[] vectors;
     }
 
     /// <summary>
@@ -51,11 +52,19 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// handler writes PIEACK to allow the next one. With PIECTRL.ENPIE all CPU vectors come
     /// from the vector RAM (entries 0-31, INTx.y at 32 + 8(x-1) + y-1); otherwise from the
     /// boot ROM table (0x3FFFC0). PIECTRL.PIEVECT reads the address of the last vector.
+    /// With <c>channels</c> 16 (F2837xD, F28004x and later) input (group - 1) x 16 + (channel - 1) is INTx.y and
+    /// channels 9-16 take their vectors at 128 + 8(x-1) + y-9.
     /// </summary>
     public class C2000_PIE : C2000_Peripheral, IGPIOReceiver, INumberedGPIOOutput
     {
-        public C2000_PIE(IMachine machine, CPU.C2000 cpu, C2000_PIEVectors vectors) : base(machine, 0x20)
+        public C2000_PIE(IMachine machine, CPU.C2000 cpu, C2000_PIEVectors vectors, int channels = 8) : base(machine, 0x20)
         {
+            if(channels != 8 && channels != 16)
+            {
+                throw new Exceptions.ConstructionException("a PIE group has 8 or 16 channels");
+            }
+            this.channels = channels;
+            levels = new bool[12 * channels];
             this.vectors = vectors;
             var c = new Dictionary<int, IGPIO>();
             for(var i = 0; i < 12; i++)
@@ -83,7 +92,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         public void OnGPIO(int number, bool value)
         {
-            if(number < 0 || number >= 96)
+            if(number < 0 || number >= levels.Length)
             {
                 return;
             }
@@ -93,8 +102,8 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 levels[number] = value;
                 if(rising)
                 {
-                    var g = number / 8;
-                    ifr[g] |= (ushort)(1 << (number % 8));
+                    var g = number / channels;
+                    ifr[g] |= (ushort)(1 << (number % channels));
                     Evaluate(g);
                 }
             }
@@ -142,11 +151,11 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                         var g = (word - 2) / 2;
                         if((word & 1) == 0)
                         {
-                            ier[g] = (ushort)(value & 0xFF);
+                            ier[g] = (ushort)(value & Mask);
                         }
                         else
                         {
-                            ifr[g] = (ushort)(value & 0xFF);
+                            ifr[g] = (ushort)(value & Mask);
                         }
                         Evaluate(g);
                     }
@@ -186,16 +195,19 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                         }
                         ifr[g] &= (ushort)~(1 << ch);
                     }
-                    entry = 32 + 8 * g + ch;
+                    entry = ch < 8 ? 32 + 8 * g + ch : 128 + 8 * g + ch - 8;
                 }
             }
             pieCtrl = (ushort)((pieCtrl & 1) | ((0x0D00 + 2 * entry) & 0xFFFE));
             return vectors == null ? -1 : (long)vectors.Vector(entry);
         }
 
+        private int Mask => channels == 16 ? 0xFFFF : 0xFF;
+
+        private readonly int channels;
         private ushort pieCtrl, pieAck;
         private readonly ushort[] ier = new ushort[12], ifr = new ushort[12];
-        private readonly bool[] levels = new bool[96];
+        private readonly bool[] levels;
         private readonly object sync = new object();
         private readonly C2000_PIEVectors vectors;
     }
@@ -372,14 +384,17 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     }
 
     /// <summary>
-    /// External interrupts XINT1-3 (0x7070): XINTnCR ENABLE (bit 0), POLARITY (3:2: 00/10 falling,
+    /// External interrupts XINT1-3 (XINT1-5 with <c>count</c> 5; 0x7070): XINTnCR ENABLE (bit 0), POLARITY (3:2: 00/10 falling,
     /// 01 rising, 11 both); XINTnCTR counts SYSCLKOUT since the last edge (16-bit, reset on edge).
     /// The source pin is GPIOXINTnSEL of the GPIO block. Outputs XINT1, XINT2, XINT3 pulse.
     /// </summary>
     public class C2000_XINT : C2000_Peripheral
     {
-        public C2000_XINT(IMachine machine, IC2000_PinSource gpio = null) : base(machine, 0x10)
+        public C2000_XINT(IMachine machine, IC2000_PinSource gpio = null, int count = 3) : base(machine, 0x10)
         {
+            this.count = count;
+            XINT4 = new GPIO();
+            XINT5 = new GPIO();
             XINT1 = new GPIO();
             XINT2 = new GPIO();
             XINT3 = new GPIO();
@@ -394,16 +409,18 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         public GPIO XINT1 { get; }
         public GPIO XINT2 { get; }
         public GPIO XINT3 { get; }
+        public GPIO XINT4 { get; }
+        public GPIO XINT5 { get; }
 
         public override void Reset()
         {
-            Array.Clear(cr, 0, 3);
-            Array.Clear(edgeTime, 0, 3);
+            Array.Clear(cr, 0, cr.Length);
+            Array.Clear(edgeTime, 0, edgeTime.Length);
         }
 
         protected override ushort Read(int word)
         {
-            if(word < 3)
+            if(word < count)
             {
                 return cr[word];
             }
@@ -417,7 +434,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         protected override void Write(int word, ushort value)
         {
-            if(word < 3)
+            if(word < count)
             {
                 cr[word] = (ushort)(value & 0x000D);
             }
@@ -425,7 +442,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         private void OnPin(int pin, bool level)
         {
-            for(var n = 0; n < 3; n++)
+            for(var n = 0; n < count; n++)
             {
                 if(gpio.XintSource(n) != pin || !Bit(cr[n], 0))
                 {
@@ -436,13 +453,14 @@ namespace Antmicro.Renode.Peripherals.TIC2000
                 if(fire)
                 {
                     edgeTime[n] = machine.LocalTimeSource.ElapsedVirtualTime.TotalMicroseconds;
-                    (n == 0 ? XINT1 : n == 1 ? XINT2 : XINT3).Blink();
+                    (n == 0 ? XINT1 : n == 1 ? XINT2 : n == 2 ? XINT3 : n == 3 ? XINT4 : XINT5).Blink();
                 }
             }
         }
 
-        private readonly ushort[] cr = new ushort[3];
-        private readonly double[] edgeTime = new double[3];
+        private readonly int count;
+        private readonly ushort[] cr = new ushort[5];
+        private readonly double[] edgeTime = new double[5];
         private readonly IC2000_PinSource gpio;
     }
 
@@ -450,16 +468,19 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// NMI watchdog (0x7060): NMICFG.CLOCKFAIL enables the NMI on a clock failure (system
     /// control <see cref="C2000_SysCtrl.FailOscillator"/>); NMIFLG (NMIINT, CLOCKFAIL), NMIFLGCLR,
     /// NMIFLGFRC; NMIWDCNT counts SYSCLKOUT while a flag is set and resets the device at NMIWDPRD.
-    /// Output NMI goes to the CPU NMI input.
+    /// Output NMI goes to the CPU NMI input. With <c>extended</c> (F2837xD, F28004x) NMICFG bit 0 is NMIE, the
+    /// flags are NMIINT 0, CLOCKFAIL 1, RAMUNCERR 2, FLUNCERR 3, PIEVECTERR 6, SYSDBGNMI 9 and NMISHDFLG (word 6)
+    /// keeps them over the reset.
     /// </summary>
-    public class C2000_NMIWatchdog : C2000_Peripheral
+    public class C2000_NMIWatchdog : C2000_Peripheral, IGPIOReceiver
     {
-        public C2000_NMIWatchdog(IMachine machine, C2000_SysCtrl sysctrl = null) : base(machine, 0x10)
+        public C2000_NMIWatchdog(IMachine machine, IC2000_ClockFailSource sysctrl = null, bool extended = false) : base(machine, 0x10)
         {
+            this.extended = extended;
             NMI = new GPIO();
             counter = new LimitTimer(machine.ClockSource, 1, this, "nmiwd", limit: 0xFFFF, direction: Direction.Ascending,
                 workMode: WorkMode.OneShot, eventEnabled: true);
-            counter.LimitReached += () => { this.Log(LogLevel.Info, "NMI watchdog reset"); machine.RequestReset(); };
+            counter.LimitReached += () => { this.Log(LogLevel.Info, "NMI watchdog reset"); sysctrl?.NmiWatchdogReset(); machine.RequestReset(); };
             if(sysctrl != null)
             {
                 sysctrl.ClockFailed += () => Raise(1 << 1);
@@ -468,6 +489,15 @@ namespace Antmicro.Renode.Peripherals.TIC2000
         }
 
         public GPIO NMI { get; }
+
+        /// <summary>A rising edge on input n sets NMI flag n (8: CLB of the F28004x).</summary>
+        public void OnGPIO(int number, bool value)
+        {
+            if(value && number > 0 && number < 16)
+            {
+                Raise((ushort)(1 << number));
+            }
+        }
 
         public override void Reset()
         {
@@ -486,6 +516,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             case 1: return flg;
             case 4: SyncTime(machine); return (ushort)counter.Value;
             case 5: return prd;
+            case 6: return shadow;
             default: return 0;
             }
         }
@@ -498,25 +529,31 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             }
             switch(word)
             {
-            case 0: cfg |= (ushort)(value & 2); break;      // can only be set
+            case 0: cfg |= (ushort)(value & (extended ? 1 : 2)); break;      // can only be set
             case 2:
                 flg &= (ushort)~value;
-                if((flg & 2) == 0)
+                if((flg & (extended ? 0x3FE : 2)) == 0)
                 {
                     flg &= 0xFFFE;
                     counter.Enabled = false;
                     counter.Value = 0;
                 }
                 break;
-            case 3: Raise((ushort)(value & 3)); break;
+            case 3: Raise((ushort)(value & (extended ? 0x3FF : 3))); break;
             case 5: prd = value; counter.Limit = Math.Max(1UL, value); break;
             }
         }
 
         private void Raise(int bits)
         {
+            var pending = extended && Bit(flg, 0);      // no further NMI before NMIINT is cleared
             flg |= (ushort)(bits | 1);
-            if(Bit((uint)bits, 1) && !Bit(cfg, 1))
+            shadow |= flg;
+            if(extended ? !Bit(cfg, 0) : Bit((uint)bits, 1) && !Bit(cfg, 1))
+            {
+                return;
+            }
+            if(pending)
             {
                 return;
             }
@@ -526,7 +563,8 @@ namespace Antmicro.Renode.Peripherals.TIC2000
             counter.Enabled = true;
         }
 
-        private ushort cfg, flg, prd;
+        private readonly bool extended;
+        private ushort cfg, flg, prd, shadow;
         private readonly LimitTimer counter;
     }
 

@@ -30,7 +30,7 @@ namespace Antmicro.Renode.Peripherals.TIC2000
     /// Most registers are EALLOW-protected. <see cref="FailOscillator"/> simulates a missing
     /// clock (limp mode, NMI flag via the NMI block).
     /// </summary>
-    public class C2000_SysCtrl : C2000_Peripheral, IC2000_System
+    public class C2000_SysCtrl : C2000_Peripheral, IC2000_System, IC2000_ClockFailSource
     {
         public C2000_SysCtrl(IMachine machine, CPU.C2000 cpu = null, ulong internalFrequency = 10000000,
             ulong externalFrequency = 20000000) : base(machine, 0x30)
@@ -63,6 +63,10 @@ namespace Antmicro.Renode.Peripherals.TIC2000
 
         /// <summary>Set by the NMI block for clock-fail detection.</summary>
         public event Action ClockFailed;
+
+        public void NmiWatchdogReset()
+        {
+        }
 
         public bool ClockEnabled(int register, int bit)
         {
