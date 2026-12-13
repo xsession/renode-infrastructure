@@ -26,7 +26,7 @@ namespace Antmicro.Renode.Peripherals.DSP56300
     /// slot's parity (TUE when they were not all rewritten); in each receive slot the enabled RX registers take the
     /// next frame of <see cref="QueueSample"/> (0 when empty) and RDF, REDF/RODF are set (ROE when RDF was set).
     /// Interrupts: receive $30, even $32, exception $34, last slot $36; transmit $38, even $3A, exception $3C, last
-    /// slot $3E. On-demand mode, the clock and frame sync pins and the flags are not modelled.
+    /// slot $3E (the last-slot requests stay pending until taken). On-demand mode, the clock and frame sync pins and the flags are not modelled.
     /// </summary>
     public class DSP56362_ESAI : IDoubleWordPeripheral, IKnownSize
     {
@@ -40,6 +40,16 @@ namespace Antmicro.Renode.Peripherals.DSP56300
                 enabled: false, workMode: WorkMode.Periodic, eventEnabled: true);
             txTimer.LimitReached += OnTransmitSlot;
             rxTimer.LimitReached += OnReceiveSlot;
+            // the last-slot requests are events: they stay pending until the core takes them (or LIE/the section
+            // goes off), as slots are stepped in batches between the core's interrupt checks
+            controller.Serviced += vector =>
+            {
+                if(vector == 0x3E || vector == 0x36)
+                {
+                    if(vector == 0x3E) { txLast = false; } else { rxLast = false; }
+                    Update();
+                }
+            };
             Reset();
         }
 
@@ -83,7 +93,7 @@ namespace Antmicro.Renode.Peripherals.DSP56300
             Array.Clear(tx, 0, tx.Length);
             Array.Clear(rx, 0, rx.Length);
             Array.Clear(port, 0, port.Length);
-            tde = tede = tode = tue = rdf = redf = rodf = roe = false;
+            tde = tede = tode = tue = rdf = redf = rodf = roe = txLast = rxLast = false;
             written = readMask = 0;
             txSlot = rxSlot = 0;
             transmitted.Clear();
@@ -157,9 +167,13 @@ namespace Antmicro.Renode.Peripherals.DSP56300
             {
                 var was = TxEnabled != 0;
                 tcr = value;
+                if((tcr & LIE) == 0)
+                {
+                    txLast = false;
+                }
                 if((tcr & PR) != 0 || TxEnabled == 0)
                 {
-                    tde = tede = tode = tue = false;
+                    tde = tede = tode = tue = txLast = false;
                 }
                 else if(!was)
                 {
@@ -173,9 +187,13 @@ namespace Antmicro.Renode.Peripherals.DSP56300
             {
                 var was = RxEnabled != 0;
                 rcr = value;
+                if((rcr & LIE) == 0)
+                {
+                    rxLast = false;
+                }
                 if((rcr & PR) != 0 || RxEnabled == 0)
                 {
-                    rdf = redf = rodf = roe = false;
+                    rdf = redf = rodf = roe = rxLast = false;
                 }
                 else if(!was)
                 {
@@ -285,10 +303,12 @@ namespace Antmicro.Renode.Peripherals.DSP56300
                 written = 0;
                 statusRead = false;
             }
-            txLast = txSlot == slots - 1;
-            txSlot = txLast ? 0 : txSlot + 1;
+            if(txSlot == slots - 1)
+            {
+                txLast = true;
+            }
+            txSlot = txSlot == slots - 1 ? 0 : txSlot + 1;
             Update();
-            txLast = false;
         }
 
         private void OnReceiveSlot()
@@ -314,10 +334,12 @@ namespace Antmicro.Renode.Peripherals.DSP56300
                 rodf = !redf;
                 readMask = 0;
             }
-            rxLast = rxSlot == slots - 1;
-            rxSlot = rxLast ? 0 : rxSlot + 1;
+            if(rxSlot == slots - 1)
+            {
+                rxLast = true;
+            }
+            rxSlot = rxSlot == slots - 1 ? 0 : rxSlot + 1;
             Update();
-            rxLast = false;
         }
 
         private void Update()
