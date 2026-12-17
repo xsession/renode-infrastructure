@@ -445,6 +445,7 @@ namespace Antmicro.Renode.Peripherals.AVR
         private ulong NextDistance(uint top, bool dual)
         {
             ulong d;
+            var fast = Mode == Kind.Fast;
             if(dual && count == 0)
             {
                 down = false;                       // at BOTTOM the count always turns up
@@ -472,6 +473,10 @@ namespace Antmicro.Renode.Peripherals.AVR
                 {
                     d = Math.Min(d, count - v);
                 }
+                if(fast && v + 1 > count && v + 1 <= top)
+                {
+                    d = Math.Min(d, v + 1 - count);   // the output follows a match one timer clock later
+                }
             }
             if(!dual && TopIsIcr && count < top)
             {
@@ -494,11 +499,15 @@ namespace Antmicro.Renode.Peripherals.AVR
                     }
                 }
                 count = down ? count - (uint)d : count + (uint)d;
+                // a compare match at a turning point acts as the direction the count leaves it in (data sheet,
+                // phase correct PWM: OCRnx = BOTTOM gives a continuously low, OCRnx = TOP a continuously high
+                // non-inverted output; "when the OCR0A value is MAX the OCn pin value is the same as the result of a
+                // down-counting compare match")
                 if(!down && count >= top)
                 {
                     count = top;
-                    Compare(top);
                     down = true;
+                    Compare(top);
                     if(mode == Kind.Phase)
                     {
                         LoadBuffers();
@@ -511,8 +520,8 @@ namespace Antmicro.Renode.Peripherals.AVR
                 }
                 if(down && count == 0)
                 {
-                    Compare(0);
                     down = false;
+                    Compare(0);
                     tifr |= 1;
                     if(mode == Kind.PhaseFrequency)
                     {
@@ -534,6 +543,7 @@ namespace Antmicro.Renode.Peripherals.AVR
                 }
                 if(mode == Kind.Fast)
                 {
+                    FastOutputs(top + 1);           // a match at TOP acts here, before the set at BOTTOM
                     LoadBuffers();
                     for(var i = 0; i < channels; i++)
                     {
@@ -550,6 +560,10 @@ namespace Antmicro.Renode.Peripherals.AVR
             }
             count = next;
             Compare(count);
+            if(mode == Kind.Fast)
+            {
+                FastOutputs(count);
+            }
             if(count == top && TopIsIcr)
             {
                 tifr |= 0x20;
@@ -577,7 +591,29 @@ namespace Antmicro.Renode.Peripherals.AVR
                     continue;
                 }
                 tifr |= FlagBit(i + 1);
-                changed |= OutputAction(i);
+                if(Mode != Kind.Fast)
+                {
+                    changed |= OutputAction(i);
+                }
+            }
+            if(changed)
+            {
+                UpdateOutputs();
+            }
+        }
+
+        // fast PWM: OCnx changes in the timer clock after the match (data sheet, fast PWM mode: OCRnx = BOTTOM gives "a
+        // narrow spike for each MAX+1 timer clock cycle", OCRnx = TOP "a constantly high or low output"), so the duty of
+        // the non-inverted output is (OCRnx + 1) / (TOP + 1)
+        private void FastOutputs(uint at)
+        {
+            var changed = false;
+            for(var i = 0; i < channels; i++)
+            {
+                if(ocr[i] + 1 == at)
+                {
+                    changed |= OutputAction(i);
+                }
             }
             if(changed)
             {
