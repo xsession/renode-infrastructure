@@ -7,6 +7,7 @@ using System;
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Peripherals.I2C;
 using Antmicro.Renode.Peripherals.SPI;
+using Antmicro.Renode.Peripherals.Sensors;
 
 namespace Antmicro.Renode.Peripherals.Parts
 {
@@ -21,6 +22,10 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// LSM6DS3); a sensor powered down (ODR 0) reads 0. Other registers (FIFO, interrupts, embedded functions) are
     /// storage.
     /// </summary>
+    [Chip("LSM6DSOX", 0x6A, "model=LSM6DSOX")]
+    [Chip("LSM6DS3", 0x6A, "model=LSM6DS3")]
+    [Chip("LSM6DSL", 0x6A, "model=LSM6DSL")]
+    [Chip("LSM6DSO", 0x6A, "model=LSM6DSO")]
     public class LSM6DS : II2CPeripheral, ISPIPeripheral
     {
         public LSM6DS(IMachine machine, string model = "LSM6DSOX")
@@ -44,13 +49,13 @@ namespace Antmicro.Renode.Peripherals.Parts
             Reset();
         }
 
-        public double AccelX { get; set; }
-        public double AccelY { get; set; }
-        public double AccelZ { get; set; } = 1.0;
-        public double GyroX { get; set; }
-        public double GyroY { get; set; }
-        public double GyroZ { get; set; }
-        public double Temperature { get; set; } = 25.0;
+        [Measures("g", -16, 16)] public double AccelX { get; set; }
+        [Measures("g", -16, 16)] public double AccelY { get; set; }
+        [Measures("g", -16, 16)] public double AccelZ { get; set; } = 1.0;
+        [Measures("deg/s", -2000, 2000)] public double GyroX { get; set; }
+        [Measures("deg/s", -2000, 2000)] public double GyroY { get; set; }
+        [Measures("deg/s", -2000, 2000)] public double GyroZ { get; set; }
+        [Measures("degC", -40, 85)] public double Temperature { get; set; } = 25.0;
 
         public void Reset()
         {

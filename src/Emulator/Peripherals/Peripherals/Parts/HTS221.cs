@@ -6,6 +6,7 @@ using System;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Peripherals.I2C;
+using Antmicro.Renode.Peripherals.Sensors;
 
 namespace Antmicro.Renode.Peripherals.Parts
 {
@@ -17,6 +18,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// <see cref="Humidity"/> (%rH) and <see cref="Temperature"/> (°C) through that calibration, as a library
     /// interpolates them. A sub-address with bit 7 set auto-increments.
     /// </summary>
+    [Chip("HTS221", 0x5F)]
     public class HTS221 : II2CPeripheral
     {
         public HTS221(IMachine machine)
@@ -24,9 +26,9 @@ namespace Antmicro.Renode.Peripherals.Parts
             Reset();
         }
 
-        public double Humidity { get; set; } = 50;
+        [Measures("%", 0, 100)] public double Humidity { get; set; } = 50;
 
-        public double Temperature { get; set; } = 25;
+        [Measures("degC", -40, 120)] public double Temperature { get; set; } = 25;
 
         public void Reset()
         {

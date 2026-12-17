@@ -6,6 +6,7 @@ using System;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Peripherals.I2C;
+using Antmicro.Renode.Peripherals.Sensors;
 
 namespace Antmicro.Renode.Peripherals.Parts
 {
@@ -17,6 +18,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// 25 °C, 8 bits in the high byte). The outputs follow <see cref="AccelX"/>.. (g) and <see cref="Temperature"/>
     /// (°C) when read. A sub-address with bit 7 set auto-increments.
     /// </summary>
+    [Chip("LSM303AGR_Accelerometer", 0x19)]
     public class LSM303AGR_Accel : II2CPeripheral
     {
         public LSM303AGR_Accel(IMachine machine)
@@ -24,13 +26,13 @@ namespace Antmicro.Renode.Peripherals.Parts
             Reset();
         }
 
-        public double AccelX { get; set; }
+        [Measures("g", -16, 16)] public double AccelX { get; set; }
 
-        public double AccelY { get; set; }
+        [Measures("g", -16, 16)] public double AccelY { get; set; }
 
-        public double AccelZ { get; set; } = 1.0;
+        [Measures("g", -16, 16)] public double AccelZ { get; set; } = 1.0;
 
-        public double Temperature { get; set; } = 25;
+        [Measures("degC", -40, 85)] public double Temperature { get; set; } = 25;
 
         public void Reset()
         {
@@ -158,6 +160,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// 0x68-0x6D at 1.5 mgauss per digit, minus the hard-iron offsets. The outputs follow <see cref="FieldX"/>.. (gauss)
     /// when read; a single measurement returns to idle. The address auto-increments.
     /// </summary>
+    [Chip("LSM303AGR_Magnetic", 0x1E)]
     public class LSM303AGR_Mag : II2CPeripheral
     {
         public LSM303AGR_Mag(IMachine machine)
@@ -165,11 +168,11 @@ namespace Antmicro.Renode.Peripherals.Parts
             Reset();
         }
 
-        public double FieldX { get; set; } = 0.2;
+        [Measures("G", -49, 49)] public double FieldX { get; set; } = 0.2;
 
-        public double FieldY { get; set; }
+        [Measures("G", -49, 49)] public double FieldY { get; set; }
 
-        public double FieldZ { get; set; } = -0.4;
+        [Measures("G", -49, 49)] public double FieldZ { get; set; } = -0.4;
 
         public void Reset()
         {

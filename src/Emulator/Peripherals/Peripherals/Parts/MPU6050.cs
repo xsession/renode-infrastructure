@@ -6,6 +6,7 @@ using System;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Peripherals.I2C;
+using Antmicro.Renode.Peripherals.Sensors;
 
 namespace Antmicro.Renode.Peripherals.Parts
 {
@@ -17,6 +18,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// set after reset: data read 0 while asleep), PWR_MGMT_2 6C, WHO_AM_I 75 = 0x68. Data come from
     /// <see cref="AccelX"/>.. (g), <see cref="GyroX"/>.. (°/s) and <see cref="Temperature"/> (°C, raw = (T - 36.53)·340).
     /// </summary>
+    [Chip("MPU6050", 0x68)]
     public class MPU6050 : II2CPeripheral
     {
         public MPU6050(IMachine machine)
@@ -24,13 +26,13 @@ namespace Antmicro.Renode.Peripherals.Parts
             Reset();
         }
 
-        public double AccelX { get; set; }
-        public double AccelY { get; set; }
-        public double AccelZ { get; set; } = 1.0;
-        public double GyroX { get; set; }
-        public double GyroY { get; set; }
-        public double GyroZ { get; set; }
-        public double Temperature { get; set; } = 25.0;
+        [Measures("g", -16, 16)] public double AccelX { get; set; }
+        [Measures("g", -16, 16)] public double AccelY { get; set; }
+        [Measures("g", -16, 16)] public double AccelZ { get; set; } = 1.0;
+        [Measures("deg/s", -2000, 2000)] public double GyroX { get; set; }
+        [Measures("deg/s", -2000, 2000)] public double GyroY { get; set; }
+        [Measures("deg/s", -2000, 2000)] public double GyroZ { get; set; }
+        [Measures("degC", -40, 85)] public double Temperature { get; set; } = 25.0;
 
         public void Reset()
         {

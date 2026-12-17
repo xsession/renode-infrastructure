@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals.I2C;
+using Antmicro.Renode.Peripherals.Sensors;
 
 namespace Antmicro.Renode.Peripherals.Parts
 {
@@ -19,6 +20,9 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// init 0xFF). T = -45 + 175·raw/65535 °C, RH = 100·raw/65535 %. Before data are ready reads are not
     /// acknowledged in the real part; here they return 0xFF.
     /// </summary>
+    [Chip("SHT30", 0x44)]
+    [Chip("SHT31", 0x44)]
+    [Chip("SHT35", 0x44)]
     public class SHT31 : II2CPeripheral
     {
         public SHT31(IMachine machine)
@@ -27,8 +31,8 @@ namespace Antmicro.Renode.Peripherals.Parts
             Reset();
         }
 
-        public double Temperature { get; set; } = 24.0;
-        public double Humidity { get; set; } = 40.0;
+        [Measures("degC", -40, 125)] public double Temperature { get; set; } = 24.0;
+        [Measures("%", 0, 100)] public double Humidity { get; set; } = 40.0;
         public bool Heater => (status & 0x2000) != 0;
 
         public void Reset()

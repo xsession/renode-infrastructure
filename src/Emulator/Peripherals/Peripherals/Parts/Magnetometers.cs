@@ -6,6 +6,7 @@ using System;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Peripherals.I2C;
+using Antmicro.Renode.Peripherals.Sensors;
 
 namespace Antmicro.Renode.Peripherals.Parts
 {
@@ -16,6 +17,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// period 0B, chip ID 0D = 0xFF. Sensitivity 12000 LSB/G (±2 G) or 3000 LSB/G (±8 G); the field is
     /// <see cref="FieldX"/>.. in gauss.
     /// </summary>
+    [Chip("QMC5883L", 0x0D)]
     public class QMC5883L : II2CPeripheral
     {
         public QMC5883L(IMachine machine)
@@ -23,10 +25,10 @@ namespace Antmicro.Renode.Peripherals.Parts
             Reset();
         }
 
-        public double FieldX { get; set; } = 0.2;
-        public double FieldY { get; set; }
-        public double FieldZ { get; set; } = -0.4;
-        public double Temperature { get; set; } = 25;
+        [Measures("G", -8, 8)] public double FieldX { get; set; } = 0.2;
+        [Measures("G", -8, 8)] public double FieldY { get; set; }
+        [Measures("G", -8, 8)] public double FieldZ { get; set; } = -0.4;
+        [Measures("degC", -40, 85)] public double Temperature { get; set; } = 25;
 
         public void Reset()
         {
@@ -114,6 +116,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// The register pointer auto-increments and wraps from 0x0C to 0x00 (and from 0x08 to 0x03 when reading
     /// data). The field is <see cref="FieldX"/>.. in gauss.
     /// </summary>
+    [Chip("HMC5883L", 0x1E)]
     public class HMC5883L : II2CPeripheral
     {
         public HMC5883L(IMachine machine)
@@ -121,9 +124,9 @@ namespace Antmicro.Renode.Peripherals.Parts
             Reset();
         }
 
-        public double FieldX { get; set; } = 0.2;
-        public double FieldY { get; set; }
-        public double FieldZ { get; set; } = -0.4;
+        [Measures("G", -8, 8)] public double FieldX { get; set; } = 0.2;
+        [Measures("G", -8, 8)] public double FieldY { get; set; }
+        [Measures("G", -8, 8)] public double FieldZ { get; set; } = -0.4;
 
         public void Reset()
         {

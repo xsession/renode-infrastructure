@@ -6,6 +6,7 @@
 //
 using System;
 
+using Antmicro.Renode.Core;
 using Antmicro.Renode.Core.Structure.Registers;
 using Antmicro.Renode.Exceptions;
 using Antmicro.Renode.Logging;
@@ -16,9 +17,15 @@ using Antmicro.Renode.Utilities.RESD;
 
 namespace Antmicro.Renode.Peripherals.Sensors
 {
+    /// <summary>
+    /// Vishay VEML7700 ambient light sensor, I2C 0x10. Words, low byte first: 00 configuration, 01 and 02 thresholds, 03 power
+    /// saving, 04 ambient light, 05 white, 06 interrupt status, 07 ID (C481). 0.0042 lx per count at gain 2 and 800 ms (data
+    /// sheet of 2024; those before had 0.0036). Not modelled: the time of a measurement, power saving, persistence.
+    /// </summary>
+    [Chip("VEML7700", 0x10)]
     public class VEML7700 : II2CPeripheral, ISensor, IIlluminanceSensor, IProvidesRegisterCollection<WordRegisterCollection>, IUnderstandRESD
     {
-        public VEML7700()
+        public VEML7700(IMachine machine = null)
         {
             RegistersCollection = new WordRegisterCollection(this);
             DefineRegisters();
@@ -96,6 +103,7 @@ namespace Antmicro.Renode.Peripherals.Sensors
 
         public WordRegisterCollection RegistersCollection { get; }
 
+        [Measures("lx", 0, 140000)]
         public decimal Illuminance
         {
             get
@@ -191,7 +199,7 @@ namespace Antmicro.Renode.Peripherals.Sensors
             Registers.InterruptState.Define(this)
                 .WithReservedBits(0, 14)
                 .WithFlag(14, mode: FieldMode.Read, valueProviderCallback: _ => interruptRegister.Value && ScaleSample(IlluminanceLatched) > highThresholdRegister.Value, name: "Interrupt high triggered (int_th_high)")
-                .WithFlag(15, mode: FieldMode.Read, valueProviderCallback: _ => interruptRegister.Value && ScaleSample(IlluminanceLatched) > lowThresholdRegister.Value, name: "Interrupt low trigerred (int_th_low)");
+                .WithFlag(15, mode: FieldMode.Read, valueProviderCallback: _ => interruptRegister.Value && ScaleSample(IlluminanceLatched) < lowThresholdRegister.Value, name: "Interrupt low trigerred (int_th_low)");
 
             Registers.ID.Define(this)
                 .WithValueField(0, 8, mode: FieldMode.Read, valueProviderCallback: _ => DeviceID, name: "Device ID (ID)")
@@ -205,14 +213,13 @@ namespace Antmicro.Renode.Peripherals.Sensors
             return (ushort)Math.Min(result, ushort.MaxValue);
         }
 
-        // Taken directly from Zephyr
-        // https://github.com/zephyrproject-rtos/zephyr/blob/0214260fb5124ed6d810d177bc4ba13351826544/drivers/sensor/vishay/veml7700/veml7700.c#L69
+        // Lux per count, from the resolution table of the data sheet (rev. 1.8, 28-Nov-2024)
         private static readonly decimal[][] luxCoefficients = new[] {
-        	       /* 25ms    50ms    100ms   200ms   400ms   800ms  Integration Time */
-        	new [] {0.2304m, 0.1152m, 0.0576m, 0.0288m, 0.0144m, 0.0072m}, /* Gain 1 */
-        	new [] {0.1152m, 0.0576m, 0.0288m, 0.0144m, 0.0072m, 0.0036m}, /* Gain 2 */
-        	new [] {1.8432m, 0.9216m, 0.4608m, 0.2304m, 0.1152m, 0.0576m}, /* Gain 1/8 */
-        	new [] {0.9216m, 0.4608m, 0.2304m, 0.1152m, 0.0576m, 0.0288m}, /* Gain 1/4 */
+            //      25 ms    50 ms    100 ms   200 ms   400 ms   800 ms
+            new [] {0.2688m, 0.1344m, 0.0672m, 0.0336m, 0.0168m, 0.0084m}, // Gain 1
+            new [] {0.1344m, 0.0672m, 0.0336m, 0.0168m, 0.0084m, 0.0042m}, // Gain 2
+            new [] {2.1504m, 1.0752m, 0.5376m, 0.2688m, 0.1344m, 0.0672m}, // Gain 1/8
+            new [] {1.0752m, 0.5376m, 0.2688m, 0.1344m, 0.0672m, 0.0336m}, // Gain 1/4
         };
 
         private decimal IlluminanceLatched => shutdownRegister.Value ? illuminanceLatched : Illuminance;

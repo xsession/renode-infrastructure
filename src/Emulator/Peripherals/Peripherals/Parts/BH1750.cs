@@ -6,6 +6,7 @@ using System;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Peripherals.I2C;
+using Antmicro.Renode.Peripherals.Sensors;
 
 namespace Antmicro.Renode.Peripherals.Parts
 {
@@ -15,6 +16,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// 60-7F the measurement time register MTreg (default 69). A measurement takes 120 ms (H, H2) or 16 ms
     /// (L), scaled by MTreg/69; reading two bytes returns the last result, count = lux·1.2·MTreg/69 (H2: ·2).
     /// </summary>
+    [Chip("BH1750", 0x23)]
     public class BH1750 : II2CPeripheral
     {
         public BH1750(IMachine machine)
@@ -23,7 +25,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             Reset();
         }
 
-        public double Illuminance { get; set; } = 250.0;
+        [Measures("lx", 0, 100000)] public double Illuminance { get; set; } = 250.0;
 
         public void Reset()
         {

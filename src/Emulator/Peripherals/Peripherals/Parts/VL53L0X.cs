@@ -7,6 +7,7 @@ using System.Collections.Generic;
 
 using Antmicro.Renode.Core;
 using Antmicro.Renode.Peripherals.I2C;
+using Antmicro.Renode.Peripherals.Sensors;
 
 namespace Antmicro.Renode.Peripherals.Parts
 {
@@ -20,6 +21,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// answer as on a real part. A measurement takes <see cref="TimingBudget"/> seconds; the result is
     /// <see cref="Distance"/> in mm (8190 = out of range beyond 2 m).
     /// </summary>
+    [Chip("VL53L0X", 0x29)]
     public class VL53L0X : II2CPeripheral
     {
         public VL53L0X(IMachine machine)
@@ -28,7 +30,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             Reset();
         }
 
-        public double Distance { get; set; } = 250;
+        [Measures("mm", 30, 2000)] public double Distance { get; set; } = 250;
         public double TimingBudget { get; set; } = 0.033;
         public int Measurements { get; private set; }
 

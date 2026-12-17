@@ -9,6 +9,7 @@ using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals.I2C;
 using Antmicro.Renode.Peripherals.SPI;
+using Antmicro.Renode.Peripherals.Sensors;
 
 namespace Antmicro.Renode.Peripherals.Parts
 {
@@ -22,6 +23,8 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// mode; a forced measurement takes its datasheet time, then the chip sleeps), config (F5), data F7-FE
     /// (0x80000 for a skipped measurement).
     /// </summary>
+    [Chip("BME280", 0x76)]
+    [Chip("BMP280", 0x76, "bmp280=true")]
     public class BME280 : II2CPeripheral, ISPIPeripheral
     {
         public BME280(IMachine machine, bool bmp280 = false)
@@ -33,9 +36,9 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         public bool IsBmp280 { get; }
 
-        public double Temperature { get; set; } = 22.5;
-        public double Pressure { get; set; } = 101325;
-        public double Humidity { get; set; } = 48.0;
+        [Measures("degC", -40, 85)] public double Temperature { get; set; } = 22.5;
+        [Measures("Pa", 30000, 110000)] public double Pressure { get; set; } = 101325;
+        [Measures("%", 0, 100)] public double Humidity { get; set; } = 48.0;
 
         public void Reset()
         {

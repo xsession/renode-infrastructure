@@ -27,6 +27,7 @@ namespace Antmicro.Renode.Peripherals.Sensors
     /// The readings are the values set from outside. Warm-up, the moving baseline and the effect of ENV_DATA are
     /// not modelled; BASELINE keeps what is written to it.
     /// </summary>
+    [Chip("CCS811", 0x5A)]
     public class CCS811 : II2CPeripheral, IGPIOReceiver
     {
         public CCS811(IMachine machine)
@@ -37,9 +38,9 @@ namespace Antmicro.Renode.Peripherals.Sensors
         }
 
         /// <summary>Equivalent CO2 in ppm, 400 to 8192.</summary>
-        public double eCO2 { get; set; } = 400;
+        [Measures("ppm", 400, 8192)] public double eCO2 { get; set; } = 400;
         /// <summary>Volatile organic compounds in ppb, 0 to 1187.</summary>
-        public double TVOC { get; set; }
+        [Measures("ppb", 0, 1187)] public double TVOC { get; set; }
         public GPIO Interrupt { get; }
         public bool ApplicationRuns => application;
         public bool InterruptActive => !Interrupt.IsSet;
