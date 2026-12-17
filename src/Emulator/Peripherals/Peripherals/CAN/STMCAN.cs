@@ -1051,9 +1051,11 @@ namespace Antmicro.Renode.Peripherals.CAN
 
             public void ExtractDataRegisters()
             {
-                if(DLC > 0)
+                // A frame with DLC 0 still has an (empty) array: the CAN hub reads its length. A remote request keeps its
+                // DLC this way too, as zero bytes. DLC 9..15 means 8 bytes on classical CAN.
+                Data = new byte[Math.Min(DLC, 8)];
+                if(Data.Length > 0)
                 {
-                    Data = new byte[DLC];
 
                     // Extract CAN_RLR
                     for(int i = 0; i < DLC && i < 4; i++)
