@@ -39,20 +39,26 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// Not modelled / assumed (no source states it): an open-drain INT pin that is not active reads high (the pull-up
     /// every breakout has); INTCAP holds the pin levels without IPOL; with BANK = 1 and SEQOP = 0 the pointer counts
     /// through the unused addresses 0x0B-0x0F (they read 0) and rolls over after 0x1A; an external driver fighting
-    /// an output pin loses (the output latch wins); the SPI MCP23S17/S08 and HAEN are not modelled.
+    /// an output pin loses (the output latch wins). The SPI siblings MCP23S17 / MCP23S08 are <see cref="MCP23S17"/>,
+    /// which derives from this class (same registers, the SPI opcode and IOCON.HAEN on top).
     /// </summary>
     public class MCP23017 : II2CPeripheral, INumberedGPIOOutput, IGPIOReceiver, IPinDriveSource,
         IRegisterablePeripheral<IGPIOReceiver, NumberRegistrationPoint<int>>, IRegisterablePeripheral<IGPIOSender, NumberRegistrationPoint<int>>
     {
-        public MCP23017(IMachine machine, string chip = "MCP23017")
+        public MCP23017(IMachine machine, string chip = "MCP23017") : this(machine, chip, "MCP23017", "MCP23008")
+        {
+        }
+
+        /// <summary>For the SPI siblings: <paramref name="chip16"/> has two ports, <paramref name="chip8"/> one.</summary>
+        protected MCP23017(IMachine machine, string chip, string chip16, string chip8)
         {
             this.machine = machine;
             Chip = chip.ToUpperInvariant();
-            if(Chip != "MCP23017" && Chip != "MCP23008")
+            if(Chip != chip16 && Chip != chip8)
             {
-                throw new Exceptions.ConstructionException($"unknown chip {chip}: MCP23017 or MCP23008");
+                throw new Exceptions.ConstructionException($"unknown chip {chip}: {chip16} or {chip8}");
             }
-            Ports = Chip == "MCP23017" ? 2 : 1;
+            Ports = Chip == chip16 ? 2 : 1;
             PinCount = 8 * Ports;
             var c = new Dictionary<int, IGPIO>();
             for(var i = 0; i < PinCount + 2; i++)
@@ -111,7 +117,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             machine.UnregisterAsAChildOf(this, peripheral);
         }
 
-        public void Reset()
+        public virtual void Reset()
         {
             for(var p = 0; p < 2; p++)
             {
@@ -239,6 +245,8 @@ namespace Antmicro.Renode.Peripherals.Parts
             return i < 0 || port < 0 || port >= Ports ? -1 : Get(i, port);
         }
 
+        protected byte IoconValue => iocon;
+
         private bool Bank => Ports > 1 && (iocon & 0x80) != 0;
 
         private bool Mirror => Ports > 1 && (iocon & 0x40) != 0;
@@ -265,7 +273,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             return reg <= 0x0A && port <= 1 ? (reg, port) : (-1, 0);
         }
 
-        private byte NextPointer(byte p)
+        protected byte NextPointer(byte p)
         {
             if(SeqOp)
             {
@@ -299,7 +307,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             }
         }
 
-        private byte ReadRegister(byte address)
+        protected byte ReadRegister(byte address)
         {
             var (reg, port) = Decode(address);
             if(reg < 0)
@@ -314,7 +322,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             return value;
         }
 
-        private void WriteRegister(byte address, byte value)
+        protected void WriteRegister(byte address, byte value)
         {
             var (reg, port) = Decode(address);
             if(reg < 0)

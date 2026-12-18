@@ -15,8 +15,10 @@ namespace Antmicro.Renode.Peripherals.Parts
 {
     /// <summary>
     /// NXP / TI PCF8574 remote 8-bit quasi-bidirectional I/O expander (I2C 0x20-0x27 by A2..A0); <c>chip: "PCF8574A"</c>
-    /// is the same part at 0x38-0x3F (the address is the registration). From the NXP data sheet (PCF8574/74A rev. 5)
-    /// and the TI data sheet (SCPS068K):
+    /// is the same part at 0x38-0x3F (the address is the registration); <c>chip: "PCF8575"</c> is the 16-bit version
+    /// (0x20-0x27, P00-P07 = pins 0-7, P10-P17 = pins 8-15). From the NXP data sheet (PCF8574/74A rev. 5), the TI data
+    /// sheets SCPS068K (PCF8574) and PCF8575 (section 8: "the first data byte in every pair refers to port 0 (P07-P00),
+    /// and the second data byte in every pair refers to port 1"; the 16 bits reach the pins after the second byte):
     /// <list type="bullet">
     /// <item>No registers: every byte written goes to the port latch (P0 = bit 0), a later byte overwrites it; every byte
     /// read returns the levels of P7..P0 as they are now. At power-on the latch is all 1s.</item>
@@ -26,9 +28,11 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// the state it had at the last reset, or when the port is read or written. At power-on the reference state is
     /// all high, so a pin held low then makes INT active.</item>
     /// </list>
-    /// Pins as GPIOs: outputs 0-7 carry each pin's level (LEDs to VCC are lit while the pin is low: use LED
-    /// <c>invert: true</c>); output 8 is INT (also <see cref="INT"/>; not active = high, the pull-up every board has).
-    /// GPIO inputs 0-7: an external part drives pin n; input 8+n releases it. <see cref="PinDrive"/> is -1 where the
+    /// PCF8575: written bytes are taken in pairs (an odd last byte is dropped), read bytes alternate port 0 / port 1
+    /// from the start of each read transfer.
+    /// Pins as GPIOs: outputs 0..N-1 (N = 8 or 16) carry each pin's level (LEDs to VCC are lit while the pin is low: use
+    /// LED <c>invert: true</c>); output N is INT (also <see cref="INT"/>; not active = high, the pull-up every board has).
+    /// GPIO inputs 0..N-1: an external part drives pin n; input N+n releases it. <see cref="PinDrive"/> is -1 where the
     /// latch is 0, else 0 (only the weak pull-up). Assumed (no source gives it): the short strong pull-up pulse after
     /// writing a 1 is not modelled (levels change at once), and an external high cannot win over a latch 0.
     /// The TI data sheet says extra written bytes are ignored; the NXP one (followed here) says each one is output.
@@ -40,12 +44,16 @@ namespace Antmicro.Renode.Peripherals.Parts
         {
             this.machine = machine;
             Chip = chip.ToUpperInvariant();
-            if(Chip != "PCF8574" && Chip != "PCF8574A")
+            if(Chip != "PCF8574" && Chip != "PCF8574A" && Chip != "PCF8575")
             {
-                throw new Exceptions.ConstructionException($"unknown chip {chip}: PCF8574 or PCF8574A");
+                throw new Exceptions.ConstructionException($"unknown chip {chip}: PCF8574, PCF8574A or PCF8575");
             }
+            PinCount = Chip == "PCF8575" ? 16 : 8;
+            Mask = (1 << PinCount) - 1;
+            external = new bool?[PinCount];
+            toggles = new int[PinCount];
             var c = new Dictionary<int, IGPIO>();
-            for(var i = 0; i < 9; i++)
+            for(var i = 0; i <= PinCount; i++)
             {
                 c[i] = new GPIO();
             }
@@ -57,8 +65,11 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         public IReadOnlyDictionary<int, IGPIO> Connections { get; }
 
+        /// <summary>8 (PCF8574/A) or 16 (PCF8575).</summary>
+        public int PinCount { get; }
+
         /// <summary>The interrupt output (open drain, low while active).</summary>
-        public GPIO INT => (GPIO)Connections[8];
+        public GPIO INT => (GPIO)Connections[PinCount];
 
         public event Action DriveChanged;
 
@@ -84,16 +95,18 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         public void Reset()
         {
-            latch = 0xFF;
-            reference = 0xFF;
-            for(var i = 0; i < 8; i++)
+            latch = Mask;
+            lastLatch = Mask;
+            reference = Mask;
+            for(var i = 0; i < PinCount; i++)
             {
                 external[i] = null;
                 toggles[i] = 0;
             }
             BytesWritten = BytesRead = Interrupts = 0;
+            readIndex = 0;
             levels = ComputeLevels();
-            for(var i = 0; i < 8; i++)
+            for(var i = 0; i < PinCount; i++)
             {
                 Connections[i].Set((levels & (1 << i)) != 0);
             }
@@ -107,10 +120,12 @@ namespace Antmicro.Renode.Peripherals.Parts
             {
                 return;
             }
-            foreach(var b in data)
+            readIndex = 0;
+            var step = PinCount / 8;
+            for(var i = 0; i + step <= data.Length; i += step)
             {
-                BytesWritten++;
-                latch = b;
+                BytesWritten += step;
+                latch = step == 1 ? data[i] : data[i] | data[i + 1] << 8;
                 Update(false);
                 reference = levels;     // a write resets the interrupt circuit
             }
@@ -123,7 +138,8 @@ namespace Antmicro.Renode.Peripherals.Parts
             for(var i = 0; i < count; i++)
             {
                 BytesRead++;
-                r[i] = levels;
+                r[i] = (byte)(levels >> (8 * (readIndex % (PinCount / 8))));
+                readIndex++;
                 reference = levels;     // a read resets the interrupt circuit
             }
             UpdateInterrupt();
@@ -132,17 +148,18 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         public void FinishTransmission()
         {
+            readIndex = 0;
         }
 
         public void OnGPIO(int number, bool value)
         {
-            if(number >= 0 && number < 8)
+            if(number >= 0 && number < PinCount)
             {
                 external[number] = value;
             }
-            else if(number >= 8 && number < 16)
+            else if(number >= PinCount && number < 2 * PinCount)
             {
-                external[number - 8] = null;
+                external[number - PinCount] = null;
             }
             else
             {
@@ -160,27 +177,27 @@ namespace Antmicro.Renode.Peripherals.Parts
         /// <summary>Stop driving pin <paramref name="pin"/> from outside.</summary>
         public void ReleaseInput(int pin)
         {
-            OnGPIO(pin + 8, false);
+            OnGPIO(pin + PinCount, false);
         }
 
         public int PinDrive(int pin)
         {
-            return pin >= 0 && pin < 8 && (latch & (1 << pin)) == 0 ? -1 : 0;
+            return pin >= 0 && pin < PinCount && (latch & (1 << pin)) == 0 ? -1 : 0;
         }
 
-        /// <summary>The port latch as last written.</summary>
-        public byte Port => latch;
+        /// <summary>The port latch as last written (P00 in bit 0; PCF8575: P10 in bit 8).</summary>
+        public int Port => latch;
 
         /// <summary>The pin levels, P0 in bit 0.</summary>
-        public byte Levels => levels;
+        public int Levels => levels;
 
-        public int Level(int pin) => pin >= 0 && pin < 8 && (levels & (1 << pin)) != 0 ? 1 : 0;
+        public int Level(int pin) => pin >= 0 && pin < PinCount && (levels & (1 << pin)) != 0 ? 1 : 0;
 
         /// <summary>How many times pin <paramref name="pin"/> changed level since reset.</summary>
-        public int Toggles(int pin) => pin >= 0 && pin < 8 ? toggles[pin] : 0;
+        public int Toggles(int pin) => pin >= 0 && pin < PinCount ? toggles[pin] : 0;
 
         /// <summary>The pins as text, P0 first: '0' latched low, 'H'/'L' released pins (weak pull-up or driven).</summary>
-        public string Pins => new string(Enumerable.Range(0, 8).Select(i =>
+        public string Pins => new string(Enumerable.Range(0, PinCount).Select(i =>
             (latch & (1 << i)) == 0 ? '0' : (levels & (1 << i)) != 0 ? 'H' : 'L').ToArray());
 
         public bool InterruptActive => interruptActive;
@@ -192,17 +209,19 @@ namespace Antmicro.Renode.Peripherals.Parts
 
         public int BytesRead { get; private set; }
 
-        private byte ComputeLevels()
+        private int Mask { get; }
+
+        private int ComputeLevels()
         {
             var l = 0;
-            for(var i = 0; i < 8; i++)
+            for(var i = 0; i < PinCount; i++)
             {
                 if((latch & (1 << i)) != 0 && (external[i] ?? true))
                 {
                     l |= 1 << i;
                 }
             }
-            return (byte)l;
+            return l;
         }
 
         private void Update(bool evaluateInterrupt)
@@ -210,7 +229,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             var now = ComputeLevels();
             var changed = now ^ levels;
             levels = now;
-            for(var i = 0; i < 8; i++)
+            for(var i = 0; i < PinCount; i++)
             {
                 if((changed & (1 << i)) != 0)
                 {
@@ -241,12 +260,13 @@ namespace Antmicro.Renode.Peripherals.Parts
         }
 
         private readonly IMachine machine;
-        private readonly bool?[] external = new bool?[8];
-        private readonly int[] toggles = new int[8];
-        private byte latch = 0xFF;
-        private byte lastLatch = 0xFF;
-        private byte levels;
-        private byte reference;
+        private readonly bool?[] external;
+        private readonly int[] toggles;
+        private int latch;
+        private int lastLatch;
+        private int levels;
+        private int reference;
+        private int readIndex;
         private bool interruptActive;
     }
 }

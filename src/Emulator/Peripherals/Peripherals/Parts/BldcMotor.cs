@@ -342,6 +342,13 @@ namespace Antmicro.Renode.Peripherals.Parts
                 if(diode[k] && Math.Sign(current[k]) != Math.Sign(previous[k]))
                 {
                     current[k] = 0;
+                    if(count == 2)
+                    {
+                        // only one phase is left connected: no current can flow through it alone (spreading the
+                        // remaining current onto the phase that was open would leave a current loop with every FET off)
+                        current[0] = current[1] = current[2] = 0;
+                        break;
+                    }
                     var others = new int[2];
                     var n = 0;
                     for(var j = 0; j < 3; j++)
