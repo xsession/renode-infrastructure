@@ -372,7 +372,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 outputOffset.Define(asByteCollection, name: $"GPDO{index}")
                     .WithFlag(0, name: $"PadDataOut{index}",
                         valueProviderCallback: _ => Connections[index].IsSet,
-                        changeCallback: (_, value) => Connections[index].Set((invertSignal[index]?.Value ?? false) ? value : !value))
+                        changeCallback: (_, value) => Connections[index].Set((invertSignal[index]?.Value ?? false) ? !value : value))  // MSCR.INV = 1 inverts the pad
                     .WithReservedBits(1, 7)
                 ;
 
@@ -488,8 +488,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                     foreach(var i in BitHelper.GetSetBits(mask))
                     {
                         var index = registerIndex * 16 + 15 - i;
-                        var v = (values & i) == 1;
-                        Connections[index].Set((invertSignal[index]?.Value ?? false) ? v : !v);
+                        var v = ((values >> i) & 1) == 1;     // MPPDOi is bit i, its MASKi bit i + 16
+                        Connections[index].Set((invertSignal[index]?.Value ?? false) ? !v : v);
                     }
                 });
             });

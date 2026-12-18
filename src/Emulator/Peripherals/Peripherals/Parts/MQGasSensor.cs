@@ -16,7 +16,7 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// channel <c>channel</c>; an LM393 compares AO with the trimmer's voltage (<see cref="Threshold"/>) and DO
     /// (<see cref="DigitalOut"/>, open collector with the board's pull-up) goes low while AO is above it (gas above the
     /// threshold; <c>doActiveLow</c> false gives the boards wired the other way).
-    /// <para><c>type</c> picks the sensor: mq2, mq3, mq4, mq5, mq7, mq8, mq9 or mq135. Each has the curves of its data
+    /// <para><c>type</c> picks the sensor: mq2, mq3, mq4, mq5, mq6, mq7, mq8, mq9, mq131 or mq135. Each has the curves of its data
     /// sheet's sensitivity figure as ppm = a·(Rs/R0)^b fits (MQUnifiedsensor's per-gas a, b, fitted to those figures;
     /// the figures are images, so their points were not read off directly), R0 (<see cref="R0"/>) as the data sheet
     /// defines it (MQ-2/MQ-5: Rs at 1000 ppm H2; MQ-3: 0.4 mg/L alcohol; MQ-4: 1000 ppm CH4; MQ-9: 1000 ppm LPG; MQ-135:
@@ -27,6 +27,10 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// <see cref="SetGas"/> sets any gas of the type's list (mq2: lpg h2 co alcohol propane; mq3: alcohol benzene;
     /// mq4: ch4 lpg; mq5: lpg ch4 h2; mq7: co; mq8: h2; mq9: lpg ch4 co; mq135: co2 nh4 co alcohol). With several gases
     /// the lowest Rs (the dominant gas) counts.</para>
+    /// <para>MQ-6 (LPG; gases lpg ch4 h2 alcohol, clean air Rs/R0 10) and MQ-131 (ozone; gases o3 cl2, clean air 15) use
+    /// MQUnifiedsensor's example fits too; its MQ-131 O3 fit has Rs falling with ozone, as its figure was read (the real
+    /// MQ-131's sensing layer is oxidised by O3, so Rs may rise instead: not settled by a source read). MQ-131's 6 V heater
+    /// and its long preheat are not modelled. The NOx fit of that example (negative a) is left out.</para>
     /// <para>Heater: MQ-7 and MQ-9 are run with a 5 V / 1.4-1.5 V heater cycle (60 s / 90 s); CO is read in the low phase,
     /// the combustible gases in the high one (MQ-9 data sheet). With <c>heaterCycling</c> true, GPIO input 0 is the heater
     /// drive (high: 5 V phase, low: low phase) and only that phase's gases count; otherwise every gas counts.
@@ -248,6 +252,10 @@ namespace Antmicro.Renode.Peripherals.Parts
             ["mq3"] = new Spec(60, new Gas("alcohol", 0.3934, -1.504), new Gas("benzene", 4.8387, -2.68)),
             ["mq4"] = new Spec(4.4, new Gas("ch4", 1012.7, -2.786), new Gas("lpg", 3811.9, -3.113)),
             ["mq5"] = new Spec(6.5, new Gas("lpg", 80.897, -2.431), new Gas("ch4", 177.65, -2.56), new Gas("h2", 1163.8, -3.874)),
+            // MQ-6 and MQ-131: MQUnifiedsensor examples MQ-6.ino and MQ-131.ino (clean air 10 and 15)
+            ["mq6"] = new Spec(10, new Gas("lpg", 1009.2, -2.35), new Gas("ch4", 2127.2, -2.526), new Gas("h2", 88158, -3.597),
+                               new Gas("alcohol", 50000000, -6.017)),
+            ["mq131"] = new Spec(15, new Gas("o3", 23.943, -1.11), new Gas("cl2", 47.209, -1.186)),
             ["mq7"] = new Spec(27.5, new Gas("co", 99.042, -1.518, true)),
             ["mq8"] = new Spec(70, new Gas("h2", 976.97, -0.688)),
             ["mq9"] = new Spec(9.6, new Gas("lpg", 1000.5, -2.186), new Gas("ch4", 4269.6, -2.648), new Gas("co", 599.65, -2.244, true)),

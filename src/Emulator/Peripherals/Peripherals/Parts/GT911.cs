@@ -20,27 +20,40 @@ namespace Antmicro.Renode.Peripherals.Parts
     /// endian). <see cref="Touch"/>, <see cref="TouchPoints"/> and <see cref="Release"/> drive it: each change sets the
     /// buffer ready flag and pulses INT (connect it to the host's interrupt pin). The host clears the status by writing
     /// 0 to 0x814E; while a finger stays down the next scan reports it again.
+    /// Relatives with the same coordinate registers derive from it (<see cref="GT9271"/>, <see cref="GT1151"/>): their
+    /// product ID, number of points (records of 8 bytes from 0x814F up to 0x814F + 8 x points; the Linux goodix driver
+    /// reads a status byte, 8 bytes a contact and a key byte), and where the configuration block starts.
     /// </summary>
     public class GT911 : II2CPeripheral
     {
-        public GT911(int width = 480, int height = 800)
+        public GT911(int width = 480, int height = 800) : this(width, height, "911", 5, 0x8047)
+        {
+        }
+
+        protected GT911(int width, int height, string product, int maxPoints, int configAddress)
         {
             IRQ = new GPIO();
             this.width = width;
             this.height = height;
+            this.product = product;
+            this.maxPoints = maxPoints;
+            this.configAddress = configAddress;
             Reset();
         }
 
+        /// <summary>The product ID as the chip reports it at 0x8140 (ASCII).</summary>
+        public string Product => product;
+
         public GPIO IRQ { get; }
 
-        public void Reset()
+        public virtual void Reset()
         {
             Array.Clear(regs, 0, regs.Length);
-            Set(0x8140, (byte)'9', (byte)'1', (byte)'1', 0);
-            Set(0x8144, 0x60, 0x10);
-            Set(0x8146, (byte)width, (byte)(width >> 8), (byte)height, (byte)(height >> 8));
-            // configuration: version 'A', output size, 5 touches, INT on the rising edge
-            Set(0x8047, 0x41, (byte)width, (byte)(width >> 8), (byte)height, (byte)(height >> 8), 5, 0x0C);
+            for(var i = 0; i < 4 && i < product.Length; i++)
+            {
+                regs[0x140 + i] = (byte)product[i];
+            }
+            SetIdentity();
             points.Clear();
             pointer = 0;
             IRQ.Unset();
@@ -79,11 +92,11 @@ namespace Antmicro.Renode.Peripherals.Parts
             TouchPoints($"{x},{y}");
         }
 
-        /// <summary>Up to five fingers: "x,y;x,y;...". An empty string lifts them all.</summary>
+        /// <summary>Up to five fingers (ten on the relatives): "x,y;x,y;...". An empty string lifts them all.</summary>
         public void TouchPoints(string list)
         {
             points.Clear();
-            foreach(var p in (list ?? "").Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries).Take(5))
+            foreach(var p in (list ?? "").Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries).Take(maxPoints))
             {
                 var xy = p.Split(',');
                 points.Add(Tuple.Create(int.Parse(xy[0].Trim()), int.Parse(xy[1].Trim())));
@@ -99,6 +112,26 @@ namespace Antmicro.Renode.Peripherals.Parts
         /// <summary>How many times the host cleared the buffer status (reports read).</summary>
         public int Reports { get; private set; }
 
+        /// <summary>Firmware and resolution registers after the product ID, and the configuration block.</summary>
+        protected virtual void SetIdentity()
+        {
+            Set(0x8144, 0x60, 0x10);
+            Set(0x8146, (byte)width, (byte)(width >> 8), (byte)height, (byte)(height >> 8));
+            // configuration: version 'A', output size, touches, INT on the rising edge
+            Set(configAddress, 0x41, (byte)width, (byte)(width >> 8), (byte)height, (byte)(height >> 8), (byte)maxPoints, 0x0C);
+        }
+
+        /// <summary>A byte of the coordinate area after the point records (key value, checksum ...); 0 here.</summary>
+        protected virtual byte AfterPoints(int offset, int count) => 0;
+
+        protected int PointCount => points.Count;
+
+        protected int Width => width;
+
+        protected int Height => height;
+
+        protected int ConfigAddress => configAddress;
+
         private void Update()
         {
             ready = true;
@@ -106,19 +139,19 @@ namespace Antmicro.Renode.Peripherals.Parts
             this.Log(LogLevel.Debug, "touch {0}", string.Join(";", points.Select(p => $"{p.Item1},{p.Item2}")));
         }
 
-        private byte ReadRegister(int address)
+        protected byte ReadRegister(int address)
         {
             if(address == 0x814E)
             {
                 return (byte)((ready ? 0x80 : 0) | points.Count);
             }
-            if(address >= 0x814F && address < 0x814F + 5 * 8)
+            if(address >= 0x814F && address < 0x814F + maxPoints * 8 + 2)
             {
                 var n = (address - 0x814F) / 8;
                 var field = (address - 0x814F) % 8;
                 if(n >= points.Count)
                 {
-                    return 0;
+                    return AfterPoints(address - 0x814F - points.Count * 8, points.Count);
                 }
                 var (x, y) = (points[n].Item1, points[n].Item2);
                 switch(field)
@@ -151,7 +184,7 @@ namespace Antmicro.Renode.Peripherals.Parts
             regs[address - Base] = value;
         }
 
-        private void Set(int address, params byte[] values)
+        protected void Set(int address, params byte[] values)
         {
             for(var i = 0; i < values.Length; i++)
             {
@@ -163,6 +196,9 @@ namespace Antmicro.Renode.Peripherals.Parts
         private int pointer;
         private readonly int width;
         private readonly int height;
+        private readonly string product;
+        private readonly int maxPoints;
+        private readonly int configAddress;
         private readonly byte[] regs = new byte[0x200];
         private readonly List<Tuple<int, int>> points = new List<Tuple<int, int>>();
 

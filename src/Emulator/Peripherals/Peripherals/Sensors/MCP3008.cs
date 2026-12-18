@@ -35,13 +35,19 @@ namespace Antmicro.Renode.Peripherals.Sensors
     [Chip("MCP3004", 0, "inputs=4")]
     public class MCP3008 : SensorChip, IAnalogInputs
     {
-        public MCP3008(IMachine machine, int inputs = 8, double reference = 5.0) : base(machine)
+        public MCP3008(IMachine machine, int inputs = 8, double reference = 5.0) : this(machine, inputs, reference, 10)
+        {
+        }
+
+        /// <summary>For the relatives with the same frame and more bits (MCP3204/MCP3208: 12).</summary>
+        protected MCP3008(IMachine machine, int inputs, double reference, int bits) : base(machine)
         {
             if(inputs != 4 && inputs != 8)
             {
-                throw new ArgumentException("The MCP3004 has 4 inputs and the MCP3008 8");
+                throw new ArgumentException("The part has 4 or 8 inputs");
             }
             this.inputs = inputs;
+            this.bits = bits;
             Reference = reference;
             DOUT = new GPIO();
             Reset();
@@ -182,11 +188,11 @@ namespace Antmicro.Renode.Peripherals.Sensors
             {
                 return false;
             }
-            if(clock <= NullBit + 10)
+            if(clock <= NullBit + bits)
             {
-                return (code >> (NullBit + 10 - clock) & 1) != 0;       // B9 .. B0
+                return (code >> (NullBit + bits - clock) & 1) != 0;     // B9 .. B0 (B11 .. B0)
             }
-            return (code >> (clock - NullBit - 10) & 1) != 0;           // B1 .. B9
+            return (code >> (clock - NullBit - bits) & 1) != 0;         // B1 .. B9 (B1 .. B11)
         }
 
         private void Clock(bool din)
@@ -213,7 +219,7 @@ namespace Antmicro.Renode.Peripherals.Sensors
                 }
             }
             clock++;
-            if(clock > NullBit + 19)
+            if(clock > NullBit + 2 * bits - 1)
             {
                 clock = Done;
             }
@@ -233,12 +239,13 @@ namespace Antmicro.Renode.Peripherals.Sensors
                 var pair = select & ~1;
                 vin = (select & 1) == 0 ? volts[pair] - volts[pair + 1] : volts[pair + 1] - volts[pair];
             }
-            code = Reference <= 0 ? 1023 : (int)Math.Max(0, Math.Min(1023, Math.Floor(1024 * vin / Reference)));
+            var full = 1 << bits;
+            code = Reference <= 0 ? full - 1 : (int)Math.Max(0, Math.Min(full - 1, Math.Floor(full * vin / Reference)));
             LastCode = code;
             Conversions++;
         }
 
-        private readonly int inputs;
+        private readonly int inputs, bits;
         private readonly double[] volts = new double[8];
         private int clock, config, code;
         private bool selected, clk, din;
