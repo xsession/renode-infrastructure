@@ -37,12 +37,14 @@ namespace Antmicro.Renode.Peripherals.MSPM0
     /// (<see cref="MSPM0_FlashWindow"/>) the stored bits, and a CPU read of the word sets
     /// SYSCTL SYSSTATUS.FLASHSEC (single error) or FLASHDED and the FLASHDED NMI (double error).
     /// GBLINFO/BANKxINFO describe one bank of <c>flash.Size / sectorSize</c> sectors.
+    /// <c>hasEcc: false</c> is for the devices without flash ECC (MSPM0C110x, L11xx, L13xx): a word is its 64 data
+    /// bits, nothing is checked.
     /// Not modelled: multi-bank swap, CMDWEPROTC, ADDRXLATEOVR, margin modes and program timing.
     /// </summary>
     public class MSPM0_FLASHCTL : MSPM0_Peripheral
     {
         public MSPM0_FLASHCTL(IMachine machine, MappedMemory flash, MappedMemory nonmain = null, MSPM0_SYSCTL sysctl = null,
-            int sectorSize = 1024, bool hasProtA = true, ulong nonmainAddress = 0x41C00000) : base(machine, 0x2000, 1)
+            int sectorSize = 1024, bool hasProtA = true, ulong nonmainAddress = 0x41C00000, bool hasEcc = true) : base(machine, 0x2000, 1)
         {
             this.flash = flash;
             this.nonmain = nonmain;
@@ -50,6 +52,7 @@ namespace Antmicro.Renode.Peripherals.MSPM0
             this.sectorSize = sectorSize;
             this.hasProtA = hasProtA;
             this.nonmainAddress = nonmainAddress;
+            this.hasEcc = hasEcc;
             Reset();
         }
 
@@ -132,7 +135,7 @@ namespace Antmicro.Renode.Peripherals.MSPM0
             case 0x13D8: return 0;
             case 0x13DC: return 0;
             case 0x13F0: return (uint)sectorSize | (1u << 16);              // SECTORSIZE, NUMBANKS 1
-            case 0x13F4: return 0x40 | (8u << 8);                           // 64 data bits, 8 ECC bits
+            case 0x13F4: return 0x40 | (hasEcc ? 8u << 8 : 0);                           // 64 data bits, 8 ECC bits
             case 0x13F8: return 0;
             case 0x1400: return (uint)(flash.Size / sectorSize);            // BANK0 MAINSIZE
             case 0x1404: return nonmain != null ? 1u : 0u;                 // NONMAINSIZE
@@ -328,7 +331,7 @@ namespace Antmicro.Renode.Peripherals.MSPM0
                 {
                     var full = (stored & ~mask) | (expected & mask);
                     var eccExpected = (cmdCtl & (1u << 17)) != 0 ? (byte)cmdEcc[idx] : CalculateEcc(addr, full);
-                    if(eccExpected != StoredEcc(addr))
+                    if(hasEcc && eccExpected != StoredEcc(addr))
                     {
                         return 1u << 5;
                     }
@@ -353,7 +356,7 @@ namespace Antmicro.Renode.Peripherals.MSPM0
             var expected = data == ulong.MaxValue ? (byte)0xFF : CalculateEcc(addr, data);
             var corrected = data;
             var error = 0;      // 0 none, 1 single, 2 double
-            if(ecc != expected)
+            if(hasEcc && ecc != expected)
             {
                 eccOverride[addr] = ecc;
                 var syndrome = (byte)(ecc ^ CalculateEcc(addr, data));
@@ -505,6 +508,7 @@ namespace Antmicro.Renode.Peripherals.MSPM0
         private readonly bool hasProtA;
         private readonly ulong nonmainAddress;
         private readonly uint[] cmdData = new uint[16];
+        private readonly bool hasEcc;
         private readonly uint[] cmdEcc = new uint[8];
         private readonly Dictionary<ulong, byte> eccOverride = new Dictionary<ulong, byte>();
         private readonly Dictionary<ulong, ulong> rawOverride = new Dictionary<ulong, ulong>();

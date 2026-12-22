@@ -96,6 +96,7 @@ namespace Antmicro.Renode.Peripherals.UART
 
                 uart.CharReceived -= uarts[uart];
                 uarts.Remove(uart);
+                lastSent.Remove(uart);
                 uartMachines.Remove(uart);
             }
         }
@@ -163,12 +164,23 @@ namespace Antmicro.Renode.Peripherals.UART
         protected readonly HashSet<Tuple<I, I>> hasWarnedForConnection;
         protected readonly object locker;
 
+        private readonly Dictionary<I, TimeStamp> lastSent = new Dictionary<I, TimeStamp>();
+
         private void HandleCharReceived(T obj, TimeStamp when, I sender)
         {
             DataTransmitted?.Invoke(sender, obj);
 
             lock(locker)
             {
+                // On a wire no character overtakes the one before it. A time stamp taken at the edge of a time quantum
+                // can be earlier than the previous one (or have no domain at all), and would reorder them.
+                if(lastSent.TryGetValue(sender, out var last) && last.Domain != null
+                    && (when.Domain != last.Domain || when.TimeElapsed < last.TimeElapsed))
+                {
+                    when = last;
+                }
+                lastSent[sender] = when;
+
                 var rng = EmulationManager.Instance.CurrentEmulation.RandomGenerator;
                 if(rng.NextDouble() < DroppedCharacterRate)
                 {
