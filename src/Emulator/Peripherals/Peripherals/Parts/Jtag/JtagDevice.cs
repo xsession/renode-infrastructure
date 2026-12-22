@@ -63,8 +63,13 @@ namespace Antmicro.Renode.Peripherals.Parts.Jtag
         public string Bridge { get; private set; } = "";
         /// <summary>Take every design for a bridge: for a bridge file this emulation does not know.</summary>
         public bool AnyBridge { get; set; }
-        /// <summary>The protocol of Xilinx bridges: 1, or 2 with a start bit and a length.</summary>
-        public int BridgeVersion { get; set; } = 2;
+        /// <summary>The protocol of Xilinx bridges: 1, or 2 with a start bit and a length. The bridge files of the
+        /// Spartan-6 are older than protocol 2 (plain logic without a register), so it starts with 1.</summary>
+        public int BridgeVersion
+        {
+            get => bridgeVersion ?? (Family.Equals("spartan6", StringComparison.OrdinalIgnoreCase) ? 1 : 2);
+            set => bridgeVersion = value;
+        }
 
         /// <summary>Runs each time the chip is configured or cleared.</summary>
         public event Action<bool> ConfigurationChanged;
@@ -131,6 +136,7 @@ namespace Antmicro.Renode.Peripherals.Parts.Jtag
         }
 
         private readonly JtagFamily logic;
+        private int? bridgeVersion;
     }
 
     /// <summary>
