@@ -41,6 +41,8 @@ namespace Antmicro.Renode.Peripherals.UART
             ReceiveDmaRequest.Unset();
             TransmitDmaRequest.Unset();
             transmitPending = false;
+            transferComplete = true;
+            transmitDataRegisterEmpty = true;
         }
 
         public override void WriteChar(byte value)
@@ -204,7 +206,7 @@ namespace Antmicro.Renode.Peripherals.UART
                 {
                     if(!value)
                     {
-                        transferComplete.Value = true;
+                        transferComplete = true;
                     }
                 }, name: "TE")
                 .WithTaggedFlag("IDLEIE", 4)
@@ -254,7 +256,7 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithFlag(6, out receiveDmaEnabled, name: "DMAR")
                 .WithFlag(7, out transmitDmaEnabled, writeCallback: (_, val) =>
                 {
-                    TransmitDmaRequest.Set(val && transmitDataRegisterEmpty.Value);
+                    TransmitDmaRequest.Set(val && transmitDataRegisterEmpty);
                 }, name: "DMAT")
                 .WithTaggedFlag("RTSE", 8)
                 .WithTaggedFlag("CTSE", 9)
@@ -308,8 +310,8 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithFlag(3, out overrunOccured, FieldMode.Read, name: "ORE")
                 .WithTaggedFlag("IDLE", 4)
                 .WithFlag(5, FieldMode.Read, valueProviderCallback: _ => (Count != 0), name: "RXNE")
-                .WithFlag(6, out transferComplete, FieldMode.Read, name: "TC")
-                .WithFlag(7, out transmitDataRegisterEmpty, FieldMode.Read, name: "TXE")
+                .WithFlag(6, FieldMode.Read, valueProviderCallback: _ => transferComplete, name: "TC")
+                .WithFlag(7, FieldMode.Read, valueProviderCallback: _ => transmitDataRegisterEmpty, name: "TXE")
                 .WithTaggedFlag("CTSIF", 9)
                 .WithTaggedFlag("CTS", 10)
                 .WithReservedBits(13, 1)
@@ -337,7 +339,7 @@ namespace Antmicro.Renode.Peripherals.UART
                 .WithReservedBits(5, 1)
                 // the TC flag is cleared by writing 1 to TCCF
                 .WithFlag(6, FieldMode.Read | FieldMode.WriteOneToClear, name: "TCCF",
-                    writeCallback: (_, val) => { if(val) transferComplete.Value = false; })
+                    writeCallback: (_, val) => { if(val) transferComplete = false; })
                 .WithTaggedFlag("CTSCF", 9)
                 .WithReservedBits(10, 1)
                 .WithReservedBits(13, 4)
@@ -474,9 +476,9 @@ namespace Antmicro.Renode.Peripherals.UART
         {
             if(transmitEnabled.Value && enabled.Value)
             {
-                transmitDataRegisterEmpty.Value = false;
+                transmitDataRegisterEmpty = false;
                 TransmitDmaRequest.Unset();
-                transferComplete.Value = false;
+                transferComplete = false;
                 UpdateInterrupt();
                 base.TransmitCharacter((byte)value);
                 // Delay marking the transmission as done for 8 bit times
@@ -505,15 +507,14 @@ namespace Antmicro.Renode.Peripherals.UART
                 return;
             }
             transmitPending = false;
-            transmitDataRegisterEmpty.Value = true;
-            transferComplete.Value = true;
+            transferComplete = true;
+            transmitDataRegisterEmpty = true;      // last: the firmware may send the next character at once
             UpdateInterrupt();
             // the DMA request is a level: TDR empty while DMAT is set
             TransmitDmaRequest.Set(transmitDmaEnabled.Value);
         }
 
-        // The scheduled completion of a character can be lost (seen with two machines on a UART hub): a status read
-        // after the character's end time completes it as well.
+        // A status read after the character's end time completes it as well.
         private void CompleteOverdueTransmission()
         {
             if(transmitPending && machine.ElapsedVirtualTime.TimeElapsed >= transmitDoneAt)
@@ -521,6 +522,12 @@ namespace Antmicro.Renode.Peripherals.UART
                 CompleteTransmission(transmitSequence);
             }
         }
+
+        // TXE and TC are not kept in the status register: a read of it writes the register back field by field, and with
+        // several machines the end of a character comes from another thread. A flag set in the middle of a read was lost,
+        // and firmware that waits for TXE then waited for ever.
+        private volatile bool transmitDataRegisterEmpty = true;
+        private volatile bool transferComplete = true;
 
         private ulong transmitSequence;
         private bool transmitPending;
@@ -552,8 +559,8 @@ namespace Antmicro.Renode.Peripherals.UART
         {
             // TXE is cleared by a TDR write and set again when the character has moved on (at once with
             // DisableTransmissionCompleteDelay); an interrupt on TXEIE alone would fire while TDR is still full
-            var transmitRegisterEmptyInterrupt = transmitRegisterEmptyInterruptEnabled.Value && transmitDataRegisterEmpty.Value;
-            var transferCompleteInterrupt = transferComplete.Value && transferCompleteInterruptEnabled.Value;
+            var transmitRegisterEmptyInterrupt = transmitRegisterEmptyInterruptEnabled.Value && transmitDataRegisterEmpty;
+            var transferCompleteInterrupt = transferComplete && transferCompleteInterruptEnabled.Value;
             var readRegisterNotEmptyInterrupt = Count != 0 && readRegisterNotEmptyInterruptEnabled.Value;
 
             // This interrupt is expected to fire if there are not additional bits incoming after some specified time after last reception
@@ -729,7 +736,6 @@ namespace Antmicro.Renode.Peripherals.UART
         private IFlagRegisterField paritySelection;
         private IFlagRegisterField transmitRegisterEmptyInterruptEnabled;
         private IFlagRegisterField transferCompleteInterruptEnabled;
-        private IFlagRegisterField transferComplete;
         private IFlagRegisterField readRegisterNotEmptyInterruptEnabled;
         private IFlagRegisterField transmitEnabled;
         private IFlagRegisterField receiveEnabled;
@@ -761,7 +767,6 @@ namespace Antmicro.Renode.Peripherals.UART
         private IFlagRegisterField overrunDisable;
         private IFlagRegisterField overrunOccured;
         private IFlagRegisterField errorInterruptEnable;
-        private IFlagRegisterField transmitDataRegisterEmpty;
         private IValueRegisterField clockPrescaler;
         private readonly Queue<byte> intermediateReceiveQueue = new();
         private readonly object receiverThreadLock = new();
