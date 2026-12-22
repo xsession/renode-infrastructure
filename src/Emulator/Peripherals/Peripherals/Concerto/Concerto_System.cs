@@ -995,6 +995,7 @@ namespace Antmicro.Renode.Peripherals.Concerto
     /// bit (CxRINITDONE1 0x70, MSxRINITDONE1 0x78, MTOCRINITDONE 0x88) at once; RAMINIT bits read 0. The RAM
     /// contents are not cleared.
     /// </summary>
+    [AllowedTranslations(AllowedTranslation.ByteToDoubleWord | AllowedTranslation.WordToDoubleWord)]
     public class Concerto_RAMConfig : IDoubleWordPeripheral, IKnownSize, IConcertoC28View
     {
         public long Size => 0x200;

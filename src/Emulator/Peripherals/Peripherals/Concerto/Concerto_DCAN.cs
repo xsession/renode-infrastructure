@@ -21,7 +21,7 @@ namespace Antmicro.Renode.Peripherals.Concerto
     /// (Int0ID: 0x8000 status or the lowest pending object on line 0; Int1ID: line 1), TEST (LBack,
     /// Silent, Rx = 1), PERR, ABOTR, TXRQ, NWDAT, INTPND, MSGVAL, INTMUX (objects on line 1), the IF1/IF2
     /// interface sets (CMD: message number, Busy 0, DataB, DataA, TxRqst/NewDat, ClrIntPnd, Control, Arb,
-    /// Mask, WR/RD; MSK; ARB: ID 28:0 (standard IDs in 28:18), Dir, Xtd, MsgVal; MCTL: DLC, EoB, TxRqst,
+    /// Mask, WR/RD; the transfer starts when its low byte is written; MSK; ARB: ID 28:0 (standard IDs in 28:18), Dir, Xtd, MsgVal; MCTL: DLC, EoB, TxRqst,
     /// RmtEn, RxIE, TxIE, UMask, IntPnd, MsgLst, NewDat; DATA/DATB bytes 0-7, byte 0 lowest) and IF3
     /// (stored). Transmission: a valid transmit object with TxRqst leaves at once (lowest number first)
     /// unless Init or the controller is bus-off; with TEST.LBack it is also received by this node, with
@@ -30,8 +30,7 @@ namespace Antmicro.Renode.Peripherals.Concerto
     /// NewDat, MsgLst, IntPnd with RxIE; remote frames answered by transmit objects with RmtEn. Error
     /// counters and bus errors are not modelled. Outputs INT0, INT1 (levels).
     /// </summary>
-    [AllowedTranslations(AllowedTranslation.ByteToDoubleWord | AllowedTranslation.WordToDoubleWord)]
-    public class Concerto_DCAN : IDoubleWordPeripheral, IKnownSize, ICAN
+    public class Concerto_DCAN : IDoubleWordPeripheral, IWordPeripheral, IBytePeripheral, IKnownSize, ICAN
     {
         public Concerto_DCAN(IMachine machine)
         {
@@ -78,6 +77,25 @@ namespace Antmicro.Renode.Peripherals.Concerto
                 return;     // initialisation, or loopback mode: internal or external: frames from the bus are ignored
             }
             Receive(frame);
+        }
+
+        public byte ReadByte(long offset) => (byte)(ReadDoubleWord(offset & ~3L) >> (int)(8 * (offset & 3)));
+        public ushort ReadWord(long offset) => (ushort)(ReadDoubleWord(offset & ~3L) >> (int)(8 * (offset & 2)));
+        public void WriteByte(long offset, byte value) => WritePart(offset, value, 0xFF);
+        public void WriteWord(long offset, ushort value) => WritePart(offset, value, 0xFFFF);
+
+        // TI's driver writes IFxCMD in halves, the upper one first: the transfer starts with the message number
+        private void WritePart(long offset, uint value, uint mask)
+        {
+            var register = offset & ~3L;
+            var shift = (int)(8 * (offset & 3));
+            var merged = ReadDoubleWord(register) & ~(mask << shift) | (value << shift);
+            if((register == 0x100 || register == 0x120) && shift != 0)
+            {
+                ifs[(register - 0x100) / 0x20].Cmd = merged & 0x00FFC0FF;
+                return;
+            }
+            WriteDoubleWord(register, merged);
         }
 
         public uint ReadDoubleWord(long offset)
